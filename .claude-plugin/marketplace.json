@@ -1,0 +1,15 @@
+{
+  "name": "cigro-marketing",
+  "owner": {
+    "name": "cigro"
+  },
+  "plugins": [
+    {
+      "name": "influencer-marketing",
+      "source": "./plugins/influencer-marketing",
+      "description": "인스타그램 인플루언서 시딩·유가 광고와 보도자료 초안 스킬 다섯 개",
+      "version": "0.1.0"
+    }
+  ],
+  "description": "cigro 고객용 마케팅 업무 스킬 모음"
+}

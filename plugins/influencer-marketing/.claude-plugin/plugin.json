@@ -1,0 +1,17 @@
+{
+  "name": "influencer-marketing",
+  "version": "0.1.0",
+  "description": "인스타그램 인플루언서 시딩·유가 광고와 보도자료 초안. 브랜드 결 정리, 후보 발굴, 계정 검증(조회수 중앙값·적정 제안가), 컨택 문안과 성과 장부, 보도자료 초안까지. 인스타는 보기만 하고 하루 열람 상한을 지킨다.",
+  "author": {
+    "name": "cigro"
+  },
+  "keywords": [
+    "instagram",
+    "influencer",
+    "seeding",
+    "marketing",
+    "press-release"
+  ],
+  "repository": "https://github.com/endash-ai/influencer-skills",
+  "homepage": "https://github.com/endash-ai/influencer-skills"
+}
