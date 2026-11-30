@@ -189,8 +189,19 @@ def compute(data):
         n_conv = _num(c.get("conversions"), f"{name}.conversions")
         roas = _roas(conv, cost)
         adj = roas * scale if roas is not None else None
-        be = (burden_factor / m_pre * 100) if cost > 0 and m_pre > 0 else None
+        # 매체가 파는 상품의 이익률을 알면(담당자 답 + cigro_sales_report 상품별) 회사 평균 대신 그 비율로 m 을 조정한다.
+        # 판매 단계 이익률끼리의 비율만 빌려 쓴다(광고 전 이익률과 기준이 달라서).
+        m_ch, margin_basis = m_pre, "회사 평균"
+        pm, sm = c.get("products_margin_rate"), t.get("sales_stage_margin_rate")
+        if pm is not None and m_pre > 0:
+            if not sm:
+                raise ValueError(f"{name}.products_margin_rate 를 쓰려면 totals.sales_stage_margin_rate 가 필요합니다.")
+            m_ch = m_pre * _num(pm, f"{name}.products_margin_rate") / _num(sm, "totals.sales_stage_margin_rate")
+            margin_basis = str(c.get("products_label") or "지정 상품")
+        be = (burden_factor / m_ch * 100) if cost > 0 and m_ch > 0 else None
         ratio = adj / be if adj is not None and be else None
+        est_margin = conv * scale * m_ch - cost * burden_factor if m_ch > 0 else None
+        accept_loss = bool(c.get("accept_loss"))
         prev = c.get("prev") or None
         prev_roas = _roas(_num(prev.get("conversion_value"), "prev.conversion_value"),
                           _num(prev.get("ad_cost"), "prev.ad_cost")) if prev else None
@@ -223,6 +234,11 @@ def compute(data):
         else:
             decision, change = "유지", 0.0
             why = f"보정 ROAS가 손익분기의 {ratio * 100:.0f}%로 남지만 여유가 크지 않습니다."
+        if accept_loss and decision in ("줄임", "크게 줄임"):
+            decision, change = "유지", 0.0
+            why += " 담당자가 손해를 감수하는 매체(신규 고객 확보 등)로 정해 줄이지 않습니다."
+            if est_margin is not None:
+                why += f" 이번 기간 손해 추정 {-est_margin:,.0f}원."
         if prev_roas is not None and roas is not None and decision == "늘림" and roas < prev_roas * 0.85:
             decision, change = "유지", 0.0
             why += f" 다만 지난 기간 ROAS {prev_roas:.0f}%에서 {roas:.0f}%로 떨어지는 중이라 이번 달은 유지합니다."
@@ -232,6 +248,8 @@ def compute(data):
             "conversion_value": conv, "conversion_share_of_payment": conv / payment,
             "conversions": n_conv, "roas": roas, "prev_roas": prev_roas, "adjusted_roas": adj,
             "breakeven_roas": be, "margin_ratio": ratio, "saturation": sat,
+            "margin_rate": m_ch if m_ch > 0 else None, "margin_basis": margin_basis,
+            "estimated_contribution": est_margin, "accept_loss": accept_loss,
             "decision": decision, "change": change, "reason": why,
         })
 
@@ -326,12 +344,13 @@ def to_markdown(res):
     if s["warnings"]:
         out.append("")
     out += ["## 매체별 판정", "",
-            "| 매체 | 광고비(비중) | 플랫폼 ROAS | 보정 ROAS | 손익분기 ROAS | 손익분기 대비 | 포화 | 판정 |",
-            "|---|---|---|---|---|---|---|---|"]
+            "| 매체 | 광고비(비중) | 플랫폼 ROAS | 보정 ROAS | 손익분기 ROAS | 손익분기 대비 | 공헌이익 추정 | 이익률 기준 | 포화 | 판정 |",
+            "|---|---|---|---|---|---|---|---|---|---|"]
     sat_label = {"saturated": "있음", "ok": "없음", "unknown": "모름"}
     for r in rows:
         out.append(f"| {r['name']} | {_w(r['ad_cost'])} ({_p(r['ad_cost_share'])}) | {_r(r['roas'])} | "
                    f"{_r(r['adjusted_roas'])} | {_r(r['breakeven_roas'])} | {_p(r['margin_ratio'])} | "
+                   f"{_w(r['estimated_contribution'])} | {r['margin_basis']} ({_p(r['margin_rate'], 1)}) | "
                    f"{sat_label[r['saturation']['status']]} | **{r['decision']}** |")
     out.append("")
     for r in rows:
