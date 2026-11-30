@@ -7,8 +7,10 @@
 | 값 | 출처 (cigro MCP) |
 |---|---|
 | 결제금액 | `cigro_profit_summary` → `current.actual_payment` |
+| 기타수익 | `cigro_profit_summary` → `current.extra_revenue` |
+| 원가 매핑률 | `cigro_profit_summary` → `coverage.cogs_mapped_lines ÷ coverage.total_lines` |
 | 공헌이익 | `cigro_profit_summary` → `current.contribution_margin` |
-| 손익 광고비(부가세 포함), 그중 공제 부가세 | `cigro_profit_summary` → `current.ad_cost`, `current.ad_vat` |
+| 손익 광고비, 그중 매입세액으로 공제되는 광고 부가세 | `cigro_profit_summary` → `current.ad_cost`, `current.ad_vat` |
 | 매체별 광고비(세전)·전환매출·전환수 | `cigro_ad_report` `group_by: channel` → `rows[].metrics` |
 | 광고비 합계(세전) | `cigro_ad_report` → `summary.current.ad_cost` |
 | 지난 기간 매체별 값 | 같은 호출에 `compare: previous_period` → 매체별로 한 번 더 받거나, 지난 기간으로 한 번 더 호출 |
@@ -18,8 +20,8 @@
 
 ## 2. 핵심 식
 
-- **광고 실부담** = 손익 광고비 − 공제 부가세
-- **광고 전 공헌이익** = 공헌이익 + 광고 실부담
+- **광고 실부담** = 손익 광고비 − 공제 부가세. cigro 손익 공식이 공헌이익을 이렇게 계산하므로 같은 기준을 쓴다.
+- **광고 전 공헌이익** = 공헌이익 + 광고 실부담 − 기타수익. 기타수익은 광고와 무관해 뺀다.
 - **광고 전 공헌이익률(m)** = 광고 전 공헌이익 ÷ 결제금액
 - **손익분기 ROAS** = (광고 실부담 ÷ 세전 광고비) ÷ m × 100
   - 광고로 생긴 매출 1원은 m원의 이익을 남긴다. 광고비 1원을 메우려면 매출이 1/m원 필요하다는 뜻이다.
@@ -61,7 +63,7 @@
 1. 매체마다 판정 폭을 적용한 금액이 기본 제안이다.
 2. 담당자가 다음 달 총예산을 주면 합을 맞춘다.
    - **남을 때**: 손익분기 대비 100% 이상이고 포화가 없는 매체에, 여유가 큰 순서로 이번 기간 대비 최대 +40%까지 넣는다. 그래도 남으면 배분하지 않고 남는 금액이라고 알린다. 손익분기 아래 매체에 억지로 넣지 않는다.
-   - **모자랄 때**: 손익분기 대비가 낮은 매체부터 제안액의 절반까지 줄인다.
+   - **모자랄 때**: 먼저 늘림 폭을 같은 비율로 줄인다. 즉 줄인 매체에서 나온 돈만큼만 늘린다. 그래도 모자라면 손익분기 대비가 낮은 매체부터 더 줄이되, 이번 기간 대비 −40%보다 깊게는 줄이지 않는다. 그래도 남는 부족분은 담당자가 정하도록 알린다.
 3. **목표 전환매출** = 유지분 × 보정 ROAS + 늘린 금액 × 보정 ROAS × 0.85. 늘린 돈은 효율이 조금 떨어진다고 본다.
 
 ## 6. 기준을 바꾸고 싶을 때
@@ -78,5 +80,7 @@
 | `step_up` / `step_down` / `step_deep_down` | 0.2 / 0.2 / 0.4 | 한 달 변경 폭 |
 | `saturation_drop` | 0.25 | 포화로 볼 ROAS 하락 폭 |
 | `increase_haircut` | 0.85 | 늘린 금액의 효율 할인 |
+| `max_margin_rate` | 0.9 | 광고 전 공헌이익률이 이 이상이면 데이터 이상으로 보고 손익분기를 내지 않음 |
+| `min_cogs_mapping` / `warn_cogs_mapping` | 0.5 / 0.9 | 원가 매핑률이 이 미만이면 손익분기를 내지 않음 / 경고 |
 
 신규 고객 확보가 목적이면 `decrease_ratio`, `deep_cut_ratio`를 낮춰 손익분기 아래도 일부 허용할 수 있다. 다만 손실 규모(손익분기와의 차이 × 광고비)는 반드시 함께 보여 준다.

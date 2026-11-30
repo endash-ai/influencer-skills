@@ -27,15 +27,20 @@ DEFAULTS = {
     "step_deep_down": 0.40,      # 크게 줄임 폭
     "saturation_drop": 0.25,     # 많이 쓴 주의 ROAS 가 적게 쓴 주보다 이만큼 이상 낮으면 포화
     "increase_haircut": 0.85,    # 늘린 금액의 예상 ROAS 를 이만큼 깎아 잡는다(수확 체감)
+    "max_margin_rate": 0.9,      # 광고 전 공헌이익률이 이 이상이면 데이터 이상으로 보고 판정하지 않는다
+    "min_cogs_mapping": 0.5,     # 원가 매핑률이 이 미만이면 손익분기를 내지 않는다
+    "warn_cogs_mapping": 0.9,    # 이 미만이면 손익분기가 낮게(판정이 후하게) 나온다고 경고
 }
 
 EXAMPLE = {
     "period": {"from": "2026-10-01", "to": "2026-10-31"},
     "brand": "전체",
     "_note": "totals 의 actual_payment·contribution_margin·pnl_ad_cost·pnl_ad_vat 는 cigro_profit_summary 의 "
-             "current.actual_payment·contribution_margin·ad_cost·ad_vat, totals.ad_cost 는 cigro_ad_report(group_by=channel) "
+             "current.actual_payment·contribution_margin·extra_revenue·ad_cost·ad_vat, cogs_mapping_rate 는 "
+             "coverage.cogs_mapped_lines ÷ coverage.total_lines, totals.ad_cost 는 cigro_ad_report(group_by=channel) "
              "summary.current.ad_cost, channels 는 그 rows. daily 는 cigro_ad_report(group_by=date, channels=[매체]) rows.",
-    "totals": {"actual_payment": 120_000_000, "contribution_margin": 9_000_000,
+    "totals": {"actual_payment": 120_000_000, "contribution_margin": 9_000_000, "extra_revenue": 0,
+               "cogs_mapping_rate": 0.97,
                "pnl_ad_cost": 31_090_909, "pnl_ad_vat": 1_090_909, "ad_cost": 30_000_000},
     "channels": [
         {"name": "메타", "ad_cost": 18_000_000, "conversion_value": 54_000_000,
@@ -88,6 +93,8 @@ def saturation(weekly, cfg):
     rows = [(_num(w.get("ad_cost"), "weekly.ad_cost"), _num(w.get("conversion_value"), "weekly.conversion_value"))
             for w in (weekly or [])]
     rows = [r for r in rows if r[0] > 0]
+    if not rows:
+        return {"status": "unknown", "reason": "일별 자료를 받지 않음(광고비 상위 매체만 확인)"}
     if len(rows) < 6:
         return {"status": "unknown", "reason": f"주별 자료 {len(rows)}주(6주 미만)"}
     rows.sort(key=lambda r: r[0])
@@ -111,7 +118,9 @@ def compute(data):
     t = data.get("totals") or {}
     payment = _num(t.get("actual_payment"), "totals.actual_payment")
     cm = _num(t.get("contribution_margin"), "totals.contribution_margin")
-    # 손익 요약의 광고비는 부가세 포함, ad_vat 은 그중 공제받는 몫 → 실부담 = 둘의 차.
+    # 기타수익은 광고와 무관한 수익이라 광고 전 이익률에서 뺀다.
+    extra_revenue = _num(t.get("extra_revenue"), "totals.extra_revenue")
+    # cigro 손익 공식: 공헌이익에서 광고비를 빼고, 광고 매입VAT(ad_vat)는 공제로 돌려받는다 → 실부담 = 둘의 차.
     pnl_ad_cost = _num(t.get("pnl_ad_cost"), "totals.pnl_ad_cost")
     pnl_ad_vat = _num(t.get("pnl_ad_vat"), "totals.pnl_ad_vat")
     if payment <= 0:
@@ -121,11 +130,11 @@ def compute(data):
     ad_cost = _num(t.get("ad_cost"), "totals.ad_cost") if t.get("ad_cost") is not None else \
         sum(_num(c.get("ad_cost"), "ad_cost") for c in channels_in)
     burden = pnl_ad_cost - pnl_ad_vat if pnl_ad_cost > 0 else ad_cost
-    # 세전 광고비 1원당 실부담(공제 못 받는 부가세가 있으면 1보다 크다)
+    # 광고 리포트 광고비 1원당 손익상 실부담(cigro 손익 공식과 같은 기준)
     burden_factor = burden / ad_cost if ad_cost > 0 else 1.0
 
     # 광고 전 공헌이익 = 공헌이익에 광고 실부담을 되돌린 값
-    cm_pre = cm + burden
+    cm_pre = cm + burden - extra_revenue
     m_pre = cm_pre / payment
     sum_conv = sum(_num(c.get("conversion_value"), "conversion_value") for c in channels_in)
     attribution_share = sum_conv / payment
@@ -138,6 +147,7 @@ def compute(data):
         "actual_payment": payment,
         "ad_cost": ad_cost,
         "contribution_margin": cm,
+        "extra_revenue": extra_revenue,
         "contribution_margin_pre_ad": cm_pre,
         "pre_ad_margin_rate": m_pre,
         "ad_cost_share": ad_cost / payment,
@@ -148,8 +158,25 @@ def compute(data):
         "breakeven_blended_roas": (burden_factor / m_pre * 100) if ad_cost > 0 and m_pre > 0 else None,
         "warnings": [],
     }
-    if m_pre <= 0:
+    mapping = t.get("cogs_mapping_rate")
+    mapping = _num(mapping, "totals.cogs_mapping_rate") if mapping is not None else None
+    summary["cogs_mapping_rate"] = mapping
+    if mapping is not None and mapping < cfg["min_cogs_mapping"] and m_pre > 0:
+        summary["warnings"].append(
+            f"원가 매핑률이 {mapping * 100:.0f}%라 이익률을 믿을 수 없어 손익분기 ROAS를 내지 않았습니다. 원가를 먼저 입력해야 합니다.")
+        m_pre = 0.0
+        summary["breakeven_blended_roas"] = None
+    elif mapping is not None and mapping < cfg["warn_cogs_mapping"]:
+        summary["warnings"].append(
+            f"원가 매핑률 {mapping * 100:.1f}%: 원가가 빠진 만큼 이익률이 부풀어 손익분기 ROAS가 실제보다 낮게, 판정이 후하게 나옵니다.")
+    if m_pre <= 0 and summary["breakeven_blended_roas"] is not None:
         summary["warnings"].append("광고 전 공헌이익이 0 이하입니다. 광고 효율 이전에 원가·수수료 구조부터 점검해야 하며, 손익분기 ROAS를 낼 수 없습니다.")
+    elif m_pre >= cfg["max_margin_rate"]:
+        summary["warnings"].append(
+            f"광고 전 공헌이익률이 {m_pre * 100:.0f}%로 현실적이지 않습니다. 원가 미입력이나 결제금액 누락이 의심되어 손익분기 ROAS를 내지 않았습니다. "
+            "원가 매핑률과 수집 상태부터 확인해야 합니다.")
+        m_pre = 0.0
+        summary["breakeven_blended_roas"] = None
     if attribution_share > 1:
         summary["warnings"].append(
             f"플랫폼 전환매출 합이 실제 결제금액의 {attribution_share * 100:.0f}%입니다. 같은 주문을 여러 매체가 자기 성과로 잡고 있어, 매체별 ROAS를 {scale * 100:.0f}% 수준으로 깎아 판정했습니다.")
@@ -174,7 +201,7 @@ def compute(data):
             why = f"표본이 작음(광고비 {cost:,.0f}원·전환 {n_conv:,.0f}건). 지금 금액을 유지하며 한 달 더 쌓습니다."
         elif ratio is None:
             decision, change = "보류", 0.0
-            why = "손익분기 ROAS를 낼 수 없음(광고 전 공헌이익 0 이하)."
+            why = "손익분기 ROAS를 낼 수 없음(진단 경고 참고)."
         elif ratio < cfg["deep_cut_ratio"]:
             decision, change = "크게 줄임", -cfg["step_deep_down"]
             why = f"보정 ROAS가 손익분기의 {ratio * 100:.0f}%. 쓸수록 손해가 큽니다. 캠페인·소재 단위로 원인을 봅니다."
@@ -234,17 +261,29 @@ def compute(data):
                     f"총예산 중 {diff:,.0f}원은 손익분기 위에서 더 받을 여유가 있는 매체가 없어 배분하지 않았습니다. "
                     "새 매체 시험이나 소재 제작에 쓸지 담당자가 정합니다.")
         elif diff < 0:
-            # 모자라면 여유가 작은 채널부터, 채널마다 제안액의 절반까지 줄인다.
             need = -diff
-            for r in sorted([r for r in rows if r["decision"] != "보류"],
-                            key=lambda r: r["margin_ratio"] if r["margin_ratio"] is not None else -1):
-                cut = min(r["proposed"] * 0.5, need)
-                r["proposed"] -= cut
-                need -= cut
-                if need <= 0:
-                    break
+            # 1) 먼저 늘림 폭을 같은 비율로 줄인다(줄임 매체에서 나온 돈만큼만 늘린다).
+            ups = [r for r in rows if r["proposed"] > r["ad_cost"]]
+            up_total = sum(r["proposed"] - r["ad_cost"] for r in ups)
+            if up_total > 0:
+                keep = max(0.0, 1 - need / up_total)
+                for r in ups:
+                    r["proposed"] = r["ad_cost"] + (r["proposed"] - r["ad_cost"]) * keep
+                need = max(0.0, need - up_total)
+            # 2) 그래도 모자라면 여유가 작은 매체부터 더 줄이되, 한 달 최대 폭(−step_deep_down)은 넘지 않는다.
             if need > 0:
-                summary["warnings"].append(f"총예산에 맞추려면 {need:,.0f}원을 더 줄여야 합니다. 어느 매체를 뺄지 담당자가 정합니다.")
+                for r in sorted([r for r in rows if r["decision"] != "보류"],
+                                key=lambda r: r["margin_ratio"] if r["margin_ratio"] is not None else -1):
+                    floor = r["ad_cost"] * (1 - cfg["step_deep_down"])
+                    cut = min(max(0.0, r["proposed"] - floor), need)
+                    r["proposed"] -= cut
+                    need -= cut
+                    if need <= 0:
+                        break
+            if need > 0:
+                summary["warnings"].append(
+                    f"한 달 변경 폭(최대 −{cfg['step_deep_down'] * 100:.0f}%) 안에서는 총예산에 맞추려면 {need:,.0f}원이 더 줄어야 합니다. "
+                    "어느 매체를 더 뺄지 담당자가 정합니다.")
     for r in rows:
         base_roas = (r["adjusted_roas"] or 0) / 100
         extra = max(0.0, r["proposed"] - r["ad_cost"])
