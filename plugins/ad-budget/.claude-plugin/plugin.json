@@ -1,0 +1,11 @@
+{
+  "name": "ad-budget",
+  "version": "0.1.0",
+  "description": "cigro 판매·광고·손익 데이터로 매체별 ROAS와 손익분기를 진단하고, 증액·감액을 판정해 다음 달 미디어믹스를 짠다. cigro 커넥터를 함께 담고 있다.",
+  "author": {
+    "name": "cigro"
+  },
+  "keywords": ["advertising", "budget", "media-mix", "roas", "cigro"],
+  "repository": "https://github.com/endash-ai/influencer-skills",
+  "homepage": "https://github.com/endash-ai/influencer-skills"
+}

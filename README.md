@@ -53,6 +53,27 @@ Pro 이상 요금제가 필요합니다.
 - 인스타그램 자동 조회는 인스타그램 약관에 어긋날 수 있습니다. 상한을 낮게 잡았지만 계정 제한이 전혀 없다고 보장하지는 못합니다. 브랜드 본계정 대신 조회 전용 계정을 쓰는 것을 권합니다.
 - 광고·협찬 표시 안내는 참고용입니다. 세부 기준은 공정거래위원회 추천·보증 심사지침을 확인하세요.
 
+## 광고 예산 플러그인 (ad-budget)
+
+같은 마켓플레이스에 있는 두 번째 플러그인입니다. cigro에 쌓인 판매·광고·손익 데이터를 읽어 다음 세 가지를 냅니다.
+
+- 매체별 ROAS와 손익분기 ROAS, 광고가 전체 결제금액에서 차지하는 비중 진단
+- 매체별 늘림·유지·줄임 판정과 그 이유
+- 다음 달 미디어믹스: 매체별 광고비 배분과 목표 전환매출·ROAS
+
+cigro 커넥터(`https://v2.cigro.io/mcp`)가 플러그인에 같이 들어 있습니다. 설치 뒤 한 번은 직접 연결해야 합니다.
+
+- claude.ai: Customize → Plugins → **ad-budget** → **Connectors** 탭 → cigro **연결** → cigro 계정으로 로그인. 판매·광고·손익 권한을 모두 허용합니다.
+- Claude Code: `/plugin install ad-budget@cigro-marketing` 후 `/mcp`에서 cigro 로그인
+
+쓰는 예:
+
+- "지난달 광고비 매체별로 어떻게 나눌지 봐 줘. 다음 달 예산은 3천만 원이야"
+- "메타 예산 늘려도 돼?"
+- "광고가 전체 매출에서 몇 % 차지해?"
+
+판정 기준은 `ad-budget-review/references/method.md`에 있습니다. 광고 플랫폼의 예산을 직접 바꾸지는 않습니다.
+
 ## 개발
 
 원본은 각 스킬 폴더와 `shared/`입니다. 고친 뒤 `./build.sh`를 돌리면 `plugins/influencer-marketing/`와 `dist/`(업로드용 zip)가 다시 만들어집니다. 배포할 때는 `plugins/influencer-marketing/.claude-plugin/plugin.json`과 `.claude-plugin/marketplace.json`의 `version`을 함께 올립니다.

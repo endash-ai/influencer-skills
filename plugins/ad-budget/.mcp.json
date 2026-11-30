@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "cigro": {
+      "type": "http",
+      "url": "https://v2.cigro.io/mcp"
+    }
+  }
+}

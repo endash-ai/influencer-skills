@@ -9,6 +9,12 @@
       "source": "./plugins/influencer-marketing",
       "description": "인스타그램 인플루언서 시딩·유가 광고와 보도자료 초안 스킬 다섯 개",
       "version": "0.1.0"
+    },
+    {
+      "name": "ad-budget",
+      "source": "./plugins/ad-budget",
+      "description": "cigro 데이터로 광고 예산 진단·증감 판정·다음 달 미디어믹스",
+      "version": "0.1.0"
     }
   ],
   "description": "cigro 고객용 마케팅 업무 스킬 모음"
