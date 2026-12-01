@@ -71,7 +71,7 @@ SKILL.md 2절 모양대로 쓴다. 핵심 표는 **다음 달 미디어믹스**�
 
 | 담당자 답 | 하는 일 |
 |---|---|
-| "{매체}는 주로 ○○ 상품" | 1) `cigro_sales_report` `group_by: total`(같은 기간)의 `contribution_margin ÷ actual_payment`를 `totals.sales_stage_margin_rate`에 넣는다. 2) `group_by: product`, `search: ○○`로 상품을 받는다. 결제금액 가중 `contribution_margin ÷ actual_payment`를 그 매체의 `products_margin_rate`에, 상품 이름을 `products_label`에 넣는다. 찾은 상품 목록을 보여 주고 맞는지 확인한다. `context`에도 "{매체}: ○○ 위주(검색어 ○○)"로 남긴다 |
+| "{매체}는 주로 ○○ 상품" | 1) `cigro_sales_report` `group_by: total`(같은 기간)의 `contribution_margin ÷ actual_payment`를 `totals.sales_stage_margin_rate`에 넣는다. 2) `group_by: product`, `search: ○○`, `limit: 200`으로 상품을 받는다. 결제금액 가중 `contribution_margin ÷ actual_payment`를 그 매체의 `products_margin_rate`에, 상품 이름을 `products_label`에 넣는다. 원가 매핑률이 100%가 아니면 1)과 2) 모두 **원가가 입력된 매출끼리**로 나눈다. 원가 입력분 결제금액은 `gross_profit ÷ margin_rate`로 구한다. 이렇게 해야 원가 누락 비율 차이로 판정이 흔들리지 않는다. 결과가 200행으로 잘렸으면 "상위 200개 상품 기준"이라고 적는다. 상위 상품 몇 개를 이름으로 보여 주고 맞는지 묻는다. `context`에도 "{매체}: ○○ 위주(검색어 ○○)"로 남긴다 |
 | "{매체}는 신규 고객용, 손해 괜찮아" | 그 매체에 `accept_loss: true`를 넣고 `context`에 남긴다. 줄이지 않지만 손해 추정액은 보여 준다 |
 | 총예산 | `next_budget`에 넣는다. 줄인 매체에서 나온 돈만큼만 늘림 매체에 나눈다(늘림 폭이 +20%보다 작아질 수 있다) |
 | cigro 밖 광고비 | `context`에 금액을 남기고 결론 아래에 따로 적는다. 판정에는 넣지 않는다 |
