@@ -2,12 +2,16 @@
 """광고 예산 진단·증감 판정·다음 달 미디어믹스 계산기.
 
 cigro MCP 툴 결과에서 옮겨 적은 숫자(JSON)를 받아 같은 규칙으로 계산한다.
-표준 라이브러리만 쓴다. 네트워크·파일 쓰기 없음(결과는 표준 출력).
+표준 라이브러리만 쓴다. 네트워크 없음. 파일은 --plan-out 을 줄 때만 쓴다.
 
 사용:
-  python3 budget.py input.json            # 마크다운 표
-  python3 budget.py input.json --json     # 계산 결과 JSON
-  python3 budget.py --example             # 입력 예시 출력
+  python3 budget.py input.json                                   # 마크다운 표
+  python3 budget.py input.json --json                            # 계산 결과 JSON
+  python3 budget.py input.json --plan-out 광고예산-2026-12.md --month 2026-12
+                                                                 # 계획 파일까지 저장(주간 점검·결산이 읽음)
+  python3 budget.py --example                                    # 입력 예시 출력
+
+입력의 context(담당자가 알려 준 매체 사정)와 history(지난 결산 요약)는 계산에 쓰지 않고 계획 파일로 그대로 넘긴다.
 
 입력 형식은 --example 참고. 금액은 원 단위 숫자.
 """
@@ -369,10 +373,65 @@ def to_markdown(res):
     return "\n".join(out)
 
 
+PLAN_START, PLAN_END = "<!-- ad-budget-plan:start -->", "<!-- ad-budget-plan:end -->"
+
+
+def plan_document(res, data, month):
+    """계획 파일: 사람이 읽는 요약 + 스크립트가 읽는 JSON 블록(track.py 가 읽는다)."""
+    s, rows = res["summary"], res["channels"]
+    per = s.get("period") or {}
+    plan = {
+        "version": 1,
+        "month": month,
+        "brand": s.get("brand") or "전체",
+        "basis_period": per,
+        "total_budget": s["next_total"],
+        "breakeven_blended_roas": s["breakeven_blended_roas"],
+        "attribution_scale": s["attribution_scale"],
+        "channels": [{
+            "name": r["name"], "basis_ad_cost": r["ad_cost"], "budget": r["proposed"],
+            "decision": r["decision"], "target_roas": r["target_roas"],
+            "target_conversion_value": r["expected_conversion_value"],
+            "breakeven_roas": r["breakeven_roas"], "margin_basis": r["margin_basis"],
+        } for r in rows],
+        "context": data.get("context") or {},
+        "history": data.get("history") or [],
+        "settings": {k: v for k, v in s["settings"].items() if DEFAULTS.get(k) != v},
+    }
+    lines = [f"# 광고 예산 계획 {month}", "",
+             f"- 브랜드: {plan['brand']} / 기준 기간: {per.get('from', '?')} ~ {per.get('to', '?')}",
+             f"- 총예산: {_w(plan['total_budget'])}원 / 손익분기 ROAS: {_r(plan['breakeven_blended_roas'])}", "",
+             "| 매체 | 기준 기간 광고비 | 이번 달 예산 | 판정 | 목표 ROAS | 목표 전환매출 |", "|---|---|---|---|---|---|"]
+    for c in plan["channels"]:
+        lines.append(f"| {c['name']} | {_w(c['basis_ad_cost'])} | {_w(c['budget'])} | {c['decision']} | "
+                     f"{_r(c['target_roas'])} | {_w(c['target_conversion_value'])} |")
+    if plan["context"]:
+        lines += ["", "## 담당자가 알려 준 사정", ""]
+        for k, v in plan["context"].items():
+            lines.append(f"- {k}: {v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)}")
+    lines += ["", "이 파일을 지우거나 고치지 말고, 주간 점검·월말 결산 때 대화에 올려 주세요.", "",
+              PLAN_START, "```json", json.dumps(plan, ensure_ascii=False, indent=1), "```", PLAN_END, ""]
+    return "\n".join(lines)
+
+
+def _opt(argv, name):
+    if name in argv:
+        i = argv.index(name)
+        if i + 1 < len(argv):
+            return argv[i + 1]
+    return None
+
+
 def main(argv):
     if "--example" in argv:
         print(json.dumps(EXAMPLE, ensure_ascii=False, indent=2))
         return 0
+    plan_out, month = _opt(argv, "--plan-out"), _opt(argv, "--month")
+    if plan_out and not (month and len(month) == 7 and month[4] == "-"):
+        print("--plan-out 에는 --month YYYY-MM 이 필요합니다.", file=sys.stderr)
+        return 2
+    argv = [a for i, a in enumerate(argv) if a not in ("--plan-out", "--month")
+            and (i == 0 or argv[i - 1] not in ("--plan-out", "--month"))]
     paths = [a for a in argv if not a.startswith("--")]
     if len(paths) != 1:
         print(__doc__, file=sys.stderr)
@@ -385,6 +444,10 @@ def main(argv):
         print(f"입력 오류: {e}", file=sys.stderr)
         return 1
     print(json.dumps(res, ensure_ascii=False, indent=2) if "--json" in argv else to_markdown(res))
+    if plan_out:
+        with open(plan_out, "w", encoding="utf-8") as f:
+            f.write(plan_document(res, data, month))
+        print(f"\n계획 파일 저장: {plan_out}")
     return 0
 
 
