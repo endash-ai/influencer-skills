@@ -62,6 +62,7 @@ def track(plan, actual):
     elapsed = as_of.day
     ratio = elapsed / days
     closing = elapsed == days
+    # 계획의 목표 ROAS·목표 전환매출은 겹친 전환을 깎은(보정) 값이다. 실적도 같은 비율로 깎아 견준다.
     scale = plan.get("attribution_scale") or 1.0
     got = {str(c.get("name")): c for c in actual.get("channels") or []}
     rows, seen = [], set()
@@ -70,9 +71,11 @@ def track(plan, actual):
         name = c["name"]
         seen.add(name)
         a = got.get(name) or {}
-        spent, conv = _n(a.get("ad_cost")), _n(a.get("conversion_value"))
+        spent, platform_conv = _n(a.get("ad_cost")), _n(a.get("conversion_value"))
+        conv = platform_conv * scale
         budget = _n(c.get("budget"))
         roas = conv / spent * 100 if spent > 0 else None
+        platform_roas = platform_conv / spent * 100 if spent > 0 else None
         projected = spent / elapsed * days
         pace = projected / budget if budget > 0 else None
         target = c.get("target_roas")
@@ -86,8 +89,8 @@ def track(plan, actual):
             flags.append("덜 씀")
         judge_roas = elapsed >= TH["min_days_for_roas"] and roas is not None
         # 계획 때 이미 손익분기 아래로 알고 둔 매체(줄임 등)는 목표 대비로만 본다 — 매주 같은 경고를 되풀이하지 않는다.
-        planned_above = bool(be and target and target * scale >= be)
-        if judge_roas and planned_above and roas * scale < be:
+        planned_above = bool(be and target and target >= be)
+        if judge_roas and planned_above and roas < be:
             flags.append("손익분기 아래")
         elif judge_roas and target and roas < target * TH["roas_miss"]:
             flags.append("목표 미달")
@@ -96,16 +99,19 @@ def track(plan, actual):
         rows.append({
             "name": name, "decision": c.get("decision"), "budget": budget, "spent": spent,
             "spent_ratio": spent / budget if budget > 0 else None, "projected": projected, "pace": pace,
-            "roas": roas, "target_roas": target, "breakeven_roas": be,
+            "roas": roas, "platform_roas": platform_roas, "target_roas": target, "breakeven_roas": be,
             "conversion_value": conv, "target_conversion_value": c.get("target_conversion_value"),
             "daily_budget_left": daily_left, "flags": flags or ["정상"],
         })
     for name, a in got.items():
         if name not in seen and _n(a.get("ad_cost")) > 0:
-            spent, conv = _n(a.get("ad_cost")), _n(a.get("conversion_value"))
+            spent, platform_conv = _n(a.get("ad_cost")), _n(a.get("conversion_value"))
+            conv = platform_conv * scale
             rows.append({"name": name, "decision": None, "budget": 0.0, "spent": spent, "spent_ratio": None,
                          "projected": spent / elapsed * days, "pace": None,
-                         "roas": conv / spent * 100 if spent else None, "target_roas": None, "breakeven_roas": None,
+                         "roas": conv / spent * 100 if spent else None,
+                         "platform_roas": platform_conv / spent * 100 if spent else None,
+                         "target_roas": None, "breakeven_roas": None,
                          "conversion_value": conv, "target_conversion_value": None, "daily_budget_left": None,
                          "flags": ["계획에 없음"]})
 
@@ -120,11 +126,15 @@ def track(plan, actual):
         "roas": tot_conv / tot_spent * 100 if tot_spent else None,
         "target_roas": tot_target_conv / tot_budget * 100 if tot_budget else None,
         "roas_judged": elapsed >= TH["min_days_for_roas"],
+        "attribution_scale": scale,
         "actual_payment": actual.get("actual_payment"),
         "notes": [],
     }
     if not summary["roas_judged"]:
         summary["notes"].append(f"이번 달이 {elapsed}일밖에 지나지 않아 ROAS는 판단하지 않고 소진 속도만 봤습니다.")
+    if scale < 1.0:
+        summary["notes"].append(f"ROAS는 계획 때처럼 겹친 전환을 깎은 값(플랫폼 보고 × {scale:.2f})입니다. "
+                                f"광고 관리자 화면 숫자와 견주려면 {1 / scale:.2f}배 하세요.")
 
     if closing:
         # 결산: 판정별로 목표를 얼마나 맞혔는지 → 다음 계획의 기준을 고칠지 판단 근거
@@ -174,7 +184,7 @@ def to_markdown(res):
     if s.get("actual_payment"):
         out.append(f"- 같은 기간 결제금액 {_w(s['actual_payment'])}원, 광고비 비중 {_p(s['spent'] / s['actual_payment'])}")
     out += [""] + [f"> {n}" for n in s["notes"]] + ([""] if s["notes"] else [])
-    out += ["| 매체 | 예산 | 쓴 돈(소진율) | 월말 예상 | ROAS / 목표 | 상태 | 남은 하루 예산 |", "|---|---|---|---|---|---|---|"]
+    out += ["| 매체 | 예산 | 쓴 돈(소진율) | 월말 예상 | 보정 ROAS / 목표 | 상태 | 남은 하루 예산 |", "|---|---|---|---|---|---|---|"]
     order = {"손익분기 아래": 0, "목표 미달": 1, "많이 씀": 2, "계획에 없음": 3, "집행 없음": 4, "덜 씀": 5, "정상": 9}
     for r in sorted(rows, key=lambda r: min(order.get(f, 8) for f in r["flags"])):
         out.append(f"| {r['name']} | {_w(r['budget'])} | {_w(r['spent'])} ({_p(r['spent_ratio'])}) | {_w(r['projected'])} | "
