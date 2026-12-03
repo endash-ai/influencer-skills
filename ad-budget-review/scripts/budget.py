@@ -214,10 +214,8 @@ def compute(data):
             f"플랫폼 전환매출 합이 실제 결제금액의 {attribution_share * 100:.0f}%입니다. 같은 주문을 여러 매체가 자기 성과로 잡고 있어, 매체별 ROAS를 {scale * 100:.0f}% 수준으로 깎아 판정했습니다.")
     if conv_missing:
         summary["warnings"].append("미수집 매체가 있어 광고 기여 비중은 실제보다 낮게 나옵니다.")
-    for u in uncollected:
-        summary["warnings"].append(
-            f"{u['name']}은(는) 수집되지 않아 이 계획에서 빠졌습니다. 총예산에는 이 매체 몫이 들어 있을 수 있으니 "
-            "남는 금액을 다른 매체에 넣기 전에 확인하세요.")
+    # 행이 없는 미수집 매체 경고는 총예산이 남는지·모자라는지 본 뒤(배분 계산 뒤) 이 자리에 넣는다.
+    unc_warn_at = len(summary["warnings"])
 
     rows = []
     for c in channels_in:
@@ -312,7 +310,11 @@ def compute(data):
     if budget is not None:
         budget = _num(budget, "next_budget")
         diff = budget - sum(r["proposed"] for r in rows)
-        if diff > 0:
+        surplus = diff
+        if diff > 0 and uncollected:
+            # 행이 없는 미수집 매체가 있으면 남는 돈은 그 매체 몫일 수 있어 어느 매체에도 더 주지 않는다.
+            summary["unallocated"] = diff
+        elif diff > 0:
             # 남는 돈은 손익분기 위에서 여유가 큰 채널에만, 이번 기간 대비 최대 +cap 까지.
             cap = 2 * cfg["step_up"]
             takers = sorted([r for r in rows if r["margin_ratio"] is not None and r["margin_ratio"] >= 1
@@ -370,6 +372,16 @@ def compute(data):
                 summary["warnings"].append(
                     f"한 달 변경 폭(최대 −{cfg['step_deep_down'] * 100:.0f}%) 안에서는 총예산에 맞추려면 {need:,.0f}원이 더 줄어야 합니다. "
                     "어느 매체를 더 뺄지 담당자가 정합니다.")
+    if uncollected:
+        if budget is None:
+            tail = "이 매체 예산은 따로 정해야 합니다."
+        elif surplus > 0:
+            tail = (f"총예산에서 남는 {surplus:,.0f}원은 이 매체 몫일 수 있어 다른 매체에 배분하지 않았습니다. "
+                    "이 매체 예산을 정한 뒤 다시 계산하세요.")
+        else:
+            tail = "총예산에 이 매체 몫이 들어 있다면 다른 매체를 더 줄여야 합니다."
+        summary["warnings"][unc_warn_at:unc_warn_at] = [
+            f"{u['name']}은(는) 수집되지 않아 이 계획에서 빠졌습니다. {tail}" for u in uncollected]
     for r in rows:
         base = r.pop("_base")
         if abs(r["proposed"] - base) < 0.5:
