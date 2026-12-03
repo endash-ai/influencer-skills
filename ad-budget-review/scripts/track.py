@@ -64,7 +64,7 @@ def _has(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
-UNCOLLECTED, CONV_UNCOLLECTED = "미수집", "전환 미수집"
+UNCOLLECTED, CONV_UNCOLLECTED, PLANNED_UNCOLLECTED = "미수집", "전환 미수집", "계획 때 미수집"
 
 
 def track(plan, actual):
@@ -156,6 +156,43 @@ def track(plan, actual):
             "conversion_value": conv, "target_conversion_value": c.get("target_conversion_value"),
             "daily_budget_left": daily_left, "flags": flags or ["정상"],
         })
+    # 월초 계획 때 수집되지 않아 계획에서 빠진 매체(계획 파일 uncollected). 예산은 0이 아니라 "없음"이다.
+    planned_unc = {}
+    for u in plan.get("uncollected") or []:
+        if isinstance(u, dict) and u.get("name"):
+            planned_unc[str(u["name"])] = str(u.get("reason") or "").strip()
+        elif isinstance(u, str):
+            planned_unc[u] = ""
+    for name, plan_reason in planned_unc.items():
+        if name in seen:
+            continue
+        seen.add(name)
+        a = got.get(name)
+        if name in declared or a is None or not _has(a.get("ad_cost")):
+            reason = declared.get(name) or ("실적에 행이 없음" if a is None else "광고비 값이 비어 있음")
+            rows.append({
+                "name": name, "decision": None, "budget": None, "spent": None, "spent_ratio": None,
+                "projected": None, "pace": None, "roas": None, "platform_roas": None,
+                "target_roas": None, "breakeven_roas": None, "conversion_value": None,
+                "target_conversion_value": None, "daily_budget_left": None, "flags": [UNCOLLECTED],
+                "uncollected_reason": reason, "planned_uncollected": True,
+            })
+            continue
+        spent = _n(a.get("ad_cost"))
+        conv_ok = _has(a.get("conversion_value"))
+        platform_conv = _n(a.get("conversion_value"))
+        conv = platform_conv * scale if conv_ok else None
+        rows.append({
+            "name": name, "decision": None, "budget": None, "spent": spent, "spent_ratio": None,
+            "projected": spent / elapsed * days, "pace": None,
+            "roas": conv / spent * 100 if conv_ok and spent else None,
+            "platform_roas": platform_conv / spent * 100 if conv_ok and spent else None,
+            "target_roas": None, "breakeven_roas": None, "conversion_value": conv,
+            "target_conversion_value": None, "daily_budget_left": None, "flags": [PLANNED_UNCOLLECTED],
+            "planned_uncollected": True, "planned_reason": plan_reason,
+        })
+    # 실적 uncollected 에 계획에도 실적 행에도 없는 매체: 판단할 수 없지만 알린다.
+    unplanned_declared = [(n, r) for n, r in declared.items() if n not in seen]
     for name, a in got.items():
         if name not in seen and name not in declared and _n(a.get("ad_cost")) > 0:
             spent = _n(a.get("ad_cost"))
@@ -172,16 +209,19 @@ def track(plan, actual):
 
     missing = [r for r in rows if r["flags"] == [UNCOLLECTED]]
     conv_missing = [r for r in rows if r["flags"] == [CONV_UNCOLLECTED]]
-    incomplete = bool(missing or conv_missing)
-    # 쓴 돈·예산·월말 예상은 광고비가 수집된 매체끼리, ROAS 는 광고비와 전환매출이 모두 수집된 매체끼리.
-    spend_rows = [r for r in rows if r["spent"] is not None]
-    roas_rows = [r for r in spend_rows if r["conversion_value"] is not None]
+    incomplete = bool(missing or conv_missing or unplanned_declared)
+    # 쓴 돈·예산·월말 예상은 예산이 있고 광고비가 수집된 매체끼리(계획 때 미수집 매체는 예산이 없어 뺀다),
+    # ROAS 는 광고비와 전환매출이 모두 수집된 매체끼리.
+    unbudgeted = [r for r in rows if r["flags"] == [PLANNED_UNCOLLECTED]]
+    spend_rows = [r for r in rows if r["spent"] is not None and r not in unbudgeted]
+    roas_rows = [r for r in spend_rows + unbudgeted if r["conversion_value"] is not None]
     tot_budget = sum(r["budget"] for r in spend_rows)
     tot_spent = sum(r["spent"] for r in spend_rows)
     # 월초 계획에서 값 미수집으로 보류해 목표가 없는 계획 매체는 합계 ROAS·목표 ROAS 양쪽에서 뺀다(분자·분모를 맞춘다).
     # 뺐다는 사실과 "포함하면 ROAS"는 따로 적는다(조용히 빼지 않는다). 실적은 온전하므로 잠정으로 올리지 않는다.
     all_roas_rows = roas_rows
-    no_target = [r for r in all_roas_rows if r["decision"] is not None and not _has(r["target_conversion_value"])]
+    no_target = [r for r in all_roas_rows if (r["decision"] is not None or r in unbudgeted)
+                 and not _has(r["target_conversion_value"])]
     roas_rows = [r for r in all_roas_rows if r not in no_target]
     tot_conv = sum(r["conversion_value"] for r in roas_rows)
     roas_spent = sum(r["spent"] for r in roas_rows)
@@ -201,14 +241,21 @@ def track(plan, actual):
     }
     if incomplete:
         summary["incomplete"] = True
-        summary["uncollected"] = [r["name"] for r in missing + conv_missing]
-        summary["uncollected_budget"] = sum(r["budget"] for r in missing)
-        summary["uncollected_count"] = len(missing)
+        summary["uncollected"] = [r["name"] for r in missing + conv_missing] + [n for n, _ in unplanned_declared]
+        summary["uncollected_budget"] = sum(r["budget"] for r in missing if r["budget"] is not None)
+        summary["uncollected_count"] = len([r for r in missing if not r.get("planned_uncollected")])
+        summary["uncollected_unbudgeted_count"] = len([r for r in missing if r.get("planned_uncollected")])
+        summary["uncollected_unplanned"] = [n for n, _ in unplanned_declared]
         summary["warnings"] = [
             f"{r['name']} 실적이 수집되지 않았습니다({r['uncollected_reason']}). 이 매체는 판단하지 않았고 합계에서 뺐습니다. "
             "수집을 복구한 뒤 다시 점검하세요." for r in missing] + [
             f"{r['name']} 전환매출이 수집되지 않았습니다({r['uncollected_reason']}). 이 매체의 ROAS는 판단하지 않았고 "
-            "합계 ROAS에서 뺐습니다(광고비는 쓴 돈 합계에 넣었습니다). 수집을 복구한 뒤 다시 점검하세요." for r in conv_missing]
+            "합계 ROAS에서 뺐습니다(광고비는 쓴 돈 합계에 넣었습니다). 수집을 복구한 뒤 다시 점검하세요." for r in conv_missing] + [
+            f"{n} 실적이 수집되지 않았습니다({r or '미수집으로 표시됨'}). 계획에 없는 매체라 판단하지 않았습니다."
+            for n, r in unplanned_declared]
+    if unbudgeted:
+        summary["unbudgeted"] = [r["name"] for r in unbudgeted]
+        summary["unbudgeted_spent"] = sum(r["spent"] for r in unbudgeted)
     if no_target:
         all_spent = sum(r["spent"] for r in all_roas_rows)
         summary["no_target"] = [r["name"] for r in no_target]
@@ -262,6 +309,13 @@ def track(plan, actual):
                 "excluded": [{"name": r["name"], "why": CONV_UNCOLLECTED if r["conversion_value"] is None else "목표 없음"}
                              for r in plan_spend if r not in scope],
             }
+        if unbudgeted:
+            h = summary["history_entry"]
+            h["unbudgeted"] = [{"name": r["name"], "spent": r["spent"], "conversion_value": r["conversion_value"],
+                                "reason": r.get("planned_reason") or ""} for r in unbudgeted]
+            for r in unbudgeted:
+                h["channels"][r["name"]] = {"budget": None, "spent": r["spent"], "target_roas": None,
+                                            "roas": r["roas"], "status": PLANNED_UNCOLLECTED}
         if incomplete:
             # 잠정 결산: 미수집 매체는 판정별 집계·힌트에서 뺐다. 다음 계획이 이 달을 온전한 달로 읽지 않도록 표시한다.
             h = summary["history_entry"]
@@ -292,24 +346,37 @@ def to_markdown(res):
     out = [f"## {s['month']} {s['mode']} ({s['as_of']}까지, {s['elapsed_days']}/{s['days']}일)", ""]
     if s.get("warnings"):
         out += [f"> ⚠ {w}" for w in s["warnings"]] + [""]
-    if s.get("uncollected_count"):
-        out.append(f"- 쓴 돈 {_w(s['spent'])}원 / 수집된 매체 예산 {_w(s['budget'])}원 · 미수집 {s['uncollected_count']}개 매체"
-                   f"(예산 {_w(s['uncollected_budget'])}원) 제외 (기간 경과 {_p(s['elapsed_ratio'])})")
+    head = f"- 쓴 돈 {_w(s['spent'])}원 / "
+    if s.get("uncollected_count") or s.get("uncollected_unbudgeted_count"):
+        head += f"수집된 매체 예산 {_w(s['budget'])}원"
     else:
-        out.append(f"- 쓴 돈 {_w(s['spent'])}원 / 예산 {_w(s['budget'])}원 (기간 경과 {_p(s['elapsed_ratio'])})")
+        head += f"예산 {_w(s['budget'])}원"
+    if s.get("uncollected_count"):
+        head += f" · 미수집 {s['uncollected_count']}개 매체(예산 {_w(s['uncollected_budget'])}원) 제외"
+    if s.get("uncollected_unbudgeted_count"):
+        head += f" · 미수집 {s['uncollected_unbudgeted_count']}개 매체(계획 때도 미수집이라 예산 없음) 제외"
+    if s.get("unbudgeted"):
+        head += (f" · 계획 때 미수집 {len(s['unbudgeted'])}개 매체({', '.join(s['unbudgeted'])}, "
+                 f"쓴 돈 {_w(s['unbudgeted_spent'])}원) 제외")
+    out.append(head + f" (기간 경과 {_p(s['elapsed_ratio'])})")
     out += [f"- 이 속도면 월말 {_w(s['projected'])}원 (예산의 {_p(s['projected'] / s['budget'] if s['budget'] else None)})",
             f"- ROAS {_r(s['roas'])} / 목표 {_r(s['target_roas'])}" + (
                 f" · 목표가 없는 매체 {len(s['no_target'])}개({', '.join(s['no_target'])}) 제외, 포함하면 ROAS {_r(s['roas_all'])}"
                 if s.get("no_target") else "")]
     # 광고비가 빠진 매체가 있으면 결제금액 대비 광고비 비중은 낮게 나오므로 내지 않는다.
-    if s.get("actual_payment") and not s.get("uncollected_count"):
-        out.append(f"- 같은 기간 결제금액 {_w(s['actual_payment'])}원, 광고비 비중 {_p(s['spent'] / s['actual_payment'])}")
+    # 계획 때 미수집 매체의 광고비도 실제로 쓴 돈이므로 비중에는 넣는다.
+    if s.get("actual_payment") and not (s.get("uncollected_count") or s.get("uncollected_unbudgeted_count")
+                                        or s.get("uncollected_unplanned")):
+        ad_spent = s["spent"] + (s.get("unbudgeted_spent") or 0)
+        out.append(f"- 같은 기간 결제금액 {_w(s['actual_payment'])}원, 광고비 비중 {_p(ad_spent / s['actual_payment'])}")
     out += [""] + [f"> {n}" for n in s["notes"]] + ([""] if s["notes"] else [])
     out += ["| 매체 | 예산 | 쓴 돈(소진율) | 월말 예상 | 보정 ROAS / 목표 | 상태 | 남은 하루 예산 |", "|---|---|---|---|---|---|---|"]
     order = {UNCOLLECTED: -2, CONV_UNCOLLECTED: -1,
-             "손익분기 아래": 0, "목표 미달": 1, "많이 씀": 2, "계획에 없음": 3, "집행 없음": 4, "덜 씀": 5, "정상": 9}
+             "손익분기 아래": 0, "목표 미달": 1, "많이 씀": 2, "계획에 없음": 3, PLANNED_UNCOLLECTED: 3,
+             "집행 없음": 4, "덜 씀": 5, "정상": 9}
     for r in sorted(rows, key=lambda r: min(order.get(f, 8) for f in r["flags"])):
-        spent = "-" if r["spent"] is None else f"{_w(r['spent'])} ({_p(r['spent_ratio'])})"
+        spent = ("-" if r["spent"] is None else _w(r["spent"]) if r["budget"] is None
+                 else f"{_w(r['spent'])} ({_p(r['spent_ratio'])})")
         roas = "-" if r["flags"][0] in (UNCOLLECTED, CONV_UNCOLLECTED) else f"{_r(r['roas'])} / {_r(r['target_roas'])}"
         out.append(f"| {r['name']} | {_w(r['budget'])} | {spent} | {_w(r['projected'])} | "
                    f"{roas} | {', '.join(r['flags'])} | {_w(r['daily_budget_left'])} |")
