@@ -208,7 +208,9 @@ def track(plan, actual):
                          "platform_roas": platform_conv / spent * 100 if conv_ok and spent else None,
                          "target_roas": None, "breakeven_roas": None,
                          "conversion_value": conv, "target_conversion_value": None, "daily_budget_left": None,
-                         "flags": ["계획에 없음"]})
+                         # 계획에 없는 매체라도 전환매출이 비었으면 v1 의 전환 미수집 규칙(경고·잠정 결산)을 쓴다.
+                         "flags": ["계획에 없음"] + ([] if conv_ok else [CONV_UNCOLLECTED]),
+                         **({} if conv_ok else {"uncollected_reason": "전환매출 값이 비어 있음"})})
 
     missing = [r for r in rows if r["flags"] == [UNCOLLECTED]]
     conv_missing = [r for r in rows if CONV_UNCOLLECTED in r["flags"]]
@@ -306,13 +308,21 @@ def track(plan, actual):
                                      "roas": r["roas"]} for r in rows},
         }
         if conv_top is None or target_top is None:
-            scope = [r for r in plan_spend if r["conversion_value"] is not None and _has(r["target_conversion_value"])]
+            # 계획에 없는 매체는 목표가 없어도 전환매출이 있으면 범위에 남는다(예산 0·목표 0).
+            scope = [r for r in spend_rows if r["conversion_value"] is not None
+                     and (r["decision"] is None or _has(r["target_conversion_value"]))]
+
+            def why(r):
+                if r["decision"] is None:
+                    return "계획에 없음 · " + CONV_UNCOLLECTED
+                return CONV_UNCOLLECTED if r["conversion_value"] is None else "목표 없음"
             summary["history_entry"]["roas_scope"] = {
                 "budget": sum(r["budget"] for r in scope), "spent": sum(r["spent"] for r in scope),
                 "conversion_value": sum(r["conversion_value"] for r in scope),
                 "target_conversion_value": sum(_n(r["target_conversion_value"]) for r in scope),
-                "excluded": [{"name": r["name"], "why": CONV_UNCOLLECTED if r["conversion_value"] is None else "목표 없음"}
-                             for r in plan_spend if r not in scope],
+                # 맨 위 spent 범위에는 있는데 roas_scope 에 없는 매체를 모두 적는다
+                # (맨 위 spent − roas_scope.spent = excluded 매체들의 쓴 돈 합).
+                "excluded": [{"name": r["name"], "why": why(r)} for r in spend_rows if r not in scope],
             }
         if unbudgeted:
             h = summary["history_entry"]
@@ -332,7 +342,7 @@ def track(plan, actual):
                 if r in unbudgeted:
                     continue
                 h["channels"][r["name"]] = {"budget": r["budget"], "spent": r["spent"], "target_roas": r["target_roas"],
-                                            "roas": None, "status": CONV_UNCOLLECTED}
+                                            "roas": None, "status": ", ".join(r["flags"])}
     return {"summary": summary, "channels": rows}
 
 

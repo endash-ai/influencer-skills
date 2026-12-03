@@ -77,7 +77,7 @@ SKILL.md 2절 모양대로 쓴다. 핵심 표에는 **정상이 아닌 매체만
 
 미수집이 있는 달은 **잠정 결산**(`결산(잠정)`)이다. 미수집 매체는 판정별 집계(`by_decision`)와 `hints`에서 빠지고, `history_entry`에 `incomplete: true`, `uncollected`, 그 매체의 `status: "미수집"`(쓴 돈·ROAS는 `null`)이 남는다. 결론 첫 줄에 잠정 결산인 이유(빠진 매체)를 적고, 수집이 복구되면 결산을 다시 돌리자고 한다.
 
-`history_entry` 맨 위 `budget`·`spent`는 예산이 있고 광고비가 수집된 매체 범위다. `conversion_value`·`target_conversion_value`는 그와 같은 범위일 때만 숫자이고, 범위가 다르면(전환 미수집이나 목표 없는 매체가 있으면) `null`이며 `roas_scope`가 붙는다. `roas_scope`가 있으면 ROAS·목표 대비는 그 안의 숫자로만 계산한다. 맨 위 `spent`와 `roas_scope.conversion_value`를 섞어 나누지 않는다.
+`history_entry` 맨 위 `budget`·`spent`는 예산이 있고 광고비가 수집된 매체 범위다. `conversion_value`·`target_conversion_value`는 그와 같은 범위일 때만 숫자이고, 범위가 다르면(전환 미수집이나 목표 없는 매체가 있으면) `null`이며 `roas_scope`가 붙는다. `roas_scope.excluded`에는 맨 위 `spent` 범위에 있는데 `roas_scope`에서 빠진 매체가 모두 사유(`전환 미수집`, `목표 없음`, `계획에 없음 · 전환 미수집`)와 함께 적혀, 맨 위 `spent` − `roas_scope.spent`가 그 매체들의 쓴 돈 합과 같다. 계획에 없는 매체도 전환매출이 비었으면 전환 미수집 경고가 붙고 결산은 잠정이 된다. `roas_scope`가 있으면 ROAS·목표 대비는 그 안의 숫자로만 계산한다. 맨 위 `spent`와 `roas_scope.conversion_value`를 섞어 나누지 않는다.
 
 계획 파일 `uncollected`의 매체가 이번 실적에도 없으면 `미수집`이고 머리줄에 "미수집 {k}개 매체(계획 때도 미수집이라 예산 없음) 제외"가 붙는다. 실적의 `uncollected`에 계획에도 실적 행에도 없는 매체가 있으면 "⚠ {매체} 실적이 수집되지 않았습니다(…). 계획에 없는 매체라 판단하지 않았습니다." 경고가 붙고, 결산이면 잠정 결산이 된다. 결산 `history_entry`에서 계획 때 미수집 매체는 맨 위 `budget`·`spent`에서 빠지고 `unbudgeted`에 따로 남는다.
 
