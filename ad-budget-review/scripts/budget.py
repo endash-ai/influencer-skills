@@ -120,6 +120,14 @@ def saturation(weekly, cfg):
             if drop > 0 else f"많이 쓴 주에도 ROAS 유지(광고비 {spend_gap:.1f}배)"}
 
 
+def _change_text(r):
+    """배분 변화 폭 문구. 1% 미만은 반올림하면 '0%'로 읽히므로 실제 금액으로 적는다."""
+    chg = r["proposed"] / r["ad_cost"] - 1 if r["ad_cost"] else 0.0
+    if abs(chg) < 0.01:
+        return f"{abs(r['proposed'] - r['ad_cost']):,.0f}원(1% 미만)"
+    return f"{abs(chg) * 100:.0f}%"
+
+
 def _loss_protected(r, cfg):
     """손해 감수 매체: accept_loss 때문에 줄임·크게 줄임 대신 유지로 둔 매체(담당자에게 '줄이지 않는다'고 적은 매체)."""
     return bool(r["accept_loss"] and r["margin_ratio"] is not None and r["margin_ratio"] < cfg["decrease_ratio"])
@@ -370,7 +378,7 @@ def compute(data):
                 cut_protected = [r for r in protected if r["proposed"] < kept[id(r)] - 0.5]
             if cut_protected:
                 # ③까지 갔으면 "지키느라"가 아니다: 마지막까지 남겼지만 결국 줄였다고 적는다.
-                names = ", ".join(f"{r['name']} {(1 - r['proposed'] / r['ad_cost']) * 100:.0f}%" for r in cut_protected)
+                names = ", ".join(f"{r['name']} {_change_text(r)}" for r in cut_protected)
                 msg = f"손해 감수 매체({names})를 마지막까지 남겼지만 총예산이 모자라 결국 줄였습니다."
                 if spared > 0:
                     msg += f" 그 전에 다른 매체에서 {spared:,.0f}원을 먼저 줄였습니다."
@@ -400,15 +408,15 @@ def compute(data):
         chg = r["proposed"] / r["ad_cost"] - 1 if r["ad_cost"] else 0.0
         if _loss_protected(r, cfg) and r["proposed"] < base:
             note = (f"다만 다른 매체를 한 달 최대 폭까지 줄여도 총예산에 {shortfall_before_protected or 0:,.0f}원이 "
-                    f"모자라 {-chg * 100:.0f}% 줄였습니다.")
+                    f"모자라 {_change_text(r)} 줄였습니다.")
         elif r["proposed"] > base:
-            note = f"총예산이 남아 {chg * 100:.0f}% 늘렸습니다."
+            note = f"총예산이 남아 {_change_text(r)} 늘렸습니다."
         elif chg > 0.00005:
-            note = f"총예산에 맞추느라 {chg * 100:.0f}%만 늘렸습니다."
+            note = f"총예산에 맞추느라 {_change_text(r)}만 늘렸습니다."
         elif chg >= -0.00005:
             note = "총예산에 맞추느라 늘리지 못했습니다."
         else:
-            note = f"총예산에 맞추느라 {-chg * 100:.0f}% 줄였습니다."
+            note = f"총예산에 맞추느라 {_change_text(r)} 줄였습니다."
         r["allocation_note"] = note
         r["allocation_change"] = round(chg, 4)
     for r in rows:
@@ -439,6 +447,13 @@ def compute(data):
         "proposed": None, "expected_conversion_value": None, "target_roas": None,
     } for u in uncollected]
     return {"summary": summary, "channels": unc_rows + rows}
+
+
+def _signed_pct(chg):
+    # 0이 아닌데 반올림하면 0%가 되는 변화(0.5% 미만)는 소수 첫째 자리까지 쓴다.
+    if chg != 0 and abs(chg) < 0.005:
+        return f"{chg * 100:+.1f}%"
+    return f"{chg * 100:+.0f}%"
 
 
 def _w(v):
@@ -499,7 +514,7 @@ def to_markdown(res):
         chg = (r["proposed"] / r["ad_cost"] - 1) if r["ad_cost"] else None
         mark = " (배분 조정)" if r.get("allocation_note") else ""
         out.append(f"| {r['name']} | {_w(r['ad_cost'])} | {_w(r['proposed'])} | "
-                   f"{'-' if chg is None else f'{chg * 100:+.0f}%'}{mark} | {_p(r['proposed'] / tot if tot else None)} | "
+                   f"{'-' if chg is None else _signed_pct(chg)}{mark} | {_p(r['proposed'] / tot if tot else None)} | "
                    f"{_w(r['expected_conversion_value'])} | {_r(r['target_roas'])} |")
     # 목표 전환매출을 낼 수 없는 매체(값 미수집)는 합계 목표 ROAS 의 분모에서 뺀다.
     target_base = sum(r["proposed"] for r in rows if r["expected_conversion_value"] is not None)
