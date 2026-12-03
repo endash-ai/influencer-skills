@@ -357,17 +357,28 @@ def compute(data):
             # 3) 그래도 모자랄 때만 손해 감수 매체(accept_loss)를 줄인다 — 담당자에게 "줄이지 않는다"고 한 약속을 마지막까지 지킨다.
             protected = [r for r in rows if r["decision"] != "보류" and _loss_protected(r, cfg)]
             others = [r for r in rows if r["decision"] != "보류" and not _loss_protected(r, cfg)]
+            spared = 0.0
             if need > 0:
                 before = need
                 need = cut_down(others, need)
                 spared = before - need
-                if protected and spared > 0:
-                    summary["warnings"].append(
-                        f"손해 감수 매체({', '.join(r['name'] for r in protected)})를 지키느라 "
-                        f"다른 매체에서 {spared:,.0f}원을 줄였습니다.")
+            cut_protected = []
             if need > 0 and protected:
                 shortfall_before_protected = need
+                kept = {id(r): r["proposed"] for r in protected}
                 need = cut_down(protected, need)
+                cut_protected = [r for r in protected if r["proposed"] < kept[id(r)] - 0.5]
+            if cut_protected:
+                # ③까지 갔으면 "지키느라"가 아니다: 마지막까지 남겼지만 결국 줄였다고 적는다.
+                names = ", ".join(f"{r['name']} {(1 - r['proposed'] / r['ad_cost']) * 100:.0f}%" for r in cut_protected)
+                msg = f"손해 감수 매체({names})를 마지막까지 남겼지만 총예산이 모자라 결국 줄였습니다."
+                if spared > 0:
+                    msg += f" 그 전에 다른 매체에서 {spared:,.0f}원을 먼저 줄였습니다."
+                summary["warnings"].append(msg)
+            elif protected and spared > 0:
+                summary["warnings"].append(
+                    f"손해 감수 매체({', '.join(r['name'] for r in protected)})를 지키느라 "
+                    f"다른 매체에서 {spared:,.0f}원을 줄였습니다.")
             if need > 0:
                 summary["warnings"].append(
                     f"한 달 변경 폭(최대 −{cfg['step_deep_down'] * 100:.0f}%) 안에서는 총예산에 맞추려면 {need:,.0f}원이 더 줄어야 합니다. "
