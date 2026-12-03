@@ -117,6 +117,11 @@ def saturation(weekly, cfg):
             if drop > 0 else f"많이 쓴 주에도 ROAS 유지(광고비 {spend_gap:.1f}배)"}
 
 
+def _loss_protected(r, cfg):
+    """손해 감수 매체: accept_loss 때문에 줄임·크게 줄임 대신 유지로 둔 매체(담당자에게 '줄이지 않는다'고 적은 매체)."""
+    return bool(r["accept_loss"] and r["margin_ratio"] is not None and r["margin_ratio"] < cfg["decrease_ratio"])
+
+
 def compute(data):
     cfg = {**DEFAULTS, **(data.get("settings") or {})}
     t = data.get("totals") or {}
@@ -240,7 +245,9 @@ def compute(data):
             why = f"보정 ROAS가 손익분기의 {ratio * 100:.0f}%로 남지만 여유가 크지 않습니다."
         if accept_loss and decision in ("줄임", "크게 줄임"):
             decision, change = "유지", 0.0
-            why += " 담당자가 손해를 감수하는 매체(신규 고객 확보 등)로 정해 줄이지 않습니다."
+            # 효율 판정 문구("쓸수록 손해가 큽니다…")를 그대로 두면 "줄이지 않습니다"와 부딪치므로 새로 쓴다.
+            why = (f"보정 ROAS가 손익분기의 {ratio * 100:.0f}%로 손익분기 아래입니다. "
+                   "담당자가 손해를 감수하는 매체(신규 고객 확보 등)로 정해 줄이지 않고 유지합니다.")
             if est_margin is not None:
                 why += f" 이번 기간 손해 추정 {-est_margin:,.0f}원."
         if prev_roas is not None and roas is not None and decision == "늘림" and roas < prev_roas * 0.85:
@@ -258,10 +265,13 @@ def compute(data):
         })
 
     # 다음 달 배분: 판정 폭을 적용한 뒤, 총예산이 주어지면 그 합에 맞춘다(보류 채널은 고정).
+    # 판정(decision)은 효율 판정 그대로 두고, 배분이 판정 폭과 달라지면 allocation_note·allocation_change 로 따로 적는다.
     for r in rows:
         r["proposed"] = r["ad_cost"] * (1 + r["change"])
+        r["_base"] = r["proposed"]
     budget = data.get("next_budget")
     summary["unallocated"] = 0.0
+    shortfall_before_protected = None
     if budget is not None:
         budget = _num(budget, "next_budget")
         diff = budget - sum(r["proposed"] for r in rows)
@@ -292,20 +302,55 @@ def compute(data):
                 for r in ups:
                     r["proposed"] = r["ad_cost"] + (r["proposed"] - r["ad_cost"]) * keep
                 need = max(0.0, need - up_total)
-            # 2) 그래도 모자라면 여유가 작은 매체부터 더 줄이되, 한 달 최대 폭(−step_deep_down)은 넘지 않는다.
-            if need > 0:
-                for r in sorted([r for r in rows if r["decision"] != "보류"],
-                                key=lambda r: r["margin_ratio"] if r["margin_ratio"] is not None else -1):
+
+            def cut_down(group, need):
+                # 여유가 작은 매체부터 더 줄이되, 한 달 최대 폭(−step_deep_down)은 넘지 않는다.
+                for r in sorted(group, key=lambda r: r["margin_ratio"] if r["margin_ratio"] is not None else -1):
+                    if need <= 0:
+                        break
                     floor = r["ad_cost"] * (1 - cfg["step_deep_down"])
                     cut = min(max(0.0, r["proposed"] - floor), need)
                     r["proposed"] -= cut
                     need -= cut
-                    if need <= 0:
-                        break
+                return need
+
+            # 2) 그래도 모자라면 보류도 손해 감수도 아닌 매체를 줄인다.
+            # 3) 그래도 모자랄 때만 손해 감수 매체(accept_loss)를 줄인다 — 담당자에게 "줄이지 않는다"고 한 약속을 마지막까지 지킨다.
+            protected = [r for r in rows if r["decision"] != "보류" and _loss_protected(r, cfg)]
+            others = [r for r in rows if r["decision"] != "보류" and not _loss_protected(r, cfg)]
+            if need > 0:
+                before = need
+                need = cut_down(others, need)
+                spared = before - need
+                if protected and spared > 0:
+                    summary["warnings"].append(
+                        f"손해 감수 매체({', '.join(r['name'] for r in protected)})를 지키느라 "
+                        f"다른 매체에서 {spared:,.0f}원을 줄였습니다.")
+            if need > 0 and protected:
+                shortfall_before_protected = need
+                need = cut_down(protected, need)
             if need > 0:
                 summary["warnings"].append(
                     f"한 달 변경 폭(최대 −{cfg['step_deep_down'] * 100:.0f}%) 안에서는 총예산에 맞추려면 {need:,.0f}원이 더 줄어야 합니다. "
                     "어느 매체를 더 뺄지 담당자가 정합니다.")
+    for r in rows:
+        base = r.pop("_base")
+        if abs(r["proposed"] - base) < 0.5:
+            continue
+        chg = r["proposed"] / r["ad_cost"] - 1 if r["ad_cost"] else 0.0
+        if _loss_protected(r, cfg) and r["proposed"] < base:
+            note = (f"다만 다른 매체를 한 달 최대 폭까지 줄여도 총예산에 {shortfall_before_protected or 0:,.0f}원이 "
+                    f"모자라 {-chg * 100:.0f}% 줄였습니다.")
+        elif r["proposed"] > base:
+            note = f"총예산이 남아 {chg * 100:.0f}% 늘렸습니다."
+        elif chg > 0.00005:
+            note = f"총예산에 맞추느라 {chg * 100:.0f}%만 늘렸습니다."
+        elif chg >= -0.00005:
+            note = "총예산에 맞추느라 늘리지 못했습니다."
+        else:
+            note = f"총예산에 맞추느라 {-chg * 100:.0f}% 줄였습니다."
+        r["allocation_note"] = note
+        r["allocation_change"] = round(chg, 4)
     for r in rows:
         base_roas = (r["adjusted_roas"] or 0) / 100
         extra = max(0.0, r["proposed"] - r["ad_cost"])
@@ -358,18 +403,24 @@ def to_markdown(res):
                    f"{sat_label[r['saturation']['status']]} | **{r['decision']}** |")
     out.append("")
     for r in rows:
-        out.append(f"- **{r['name']}**: {r['reason']} 포화: {r['saturation']['reason']}.")
+        note = f" {r['allocation_note']}" if r.get("allocation_note") else ""
+        out.append(f"- **{r['name']}**: {r['reason']}{note} 포화: {r['saturation']['reason']}.")
     out += ["", "## 다음 달 미디어믹스", "",
             "| 매체 | 이번 기간 | 다음 달 제안 | 증감 | 비중 | 목표 전환매출 | 목표 ROAS |",
             "|---|---|---|---|---|---|---|"]
     tot = s["next_total"] or 0
     for r in rows:
         chg = (r["proposed"] / r["ad_cost"] - 1) if r["ad_cost"] else None
+        mark = " (배분 조정)" if r.get("allocation_note") else ""
         out.append(f"| {r['name']} | {_w(r['ad_cost'])} | {_w(r['proposed'])} | "
-                   f"{'-' if chg is None else f'{chg * 100:+.0f}%'} | {_p(r['proposed'] / tot if tot else None)} | "
+                   f"{'-' if chg is None else f'{chg * 100:+.0f}%'}{mark} | {_p(r['proposed'] / tot if tot else None)} | "
                    f"{_w(r['expected_conversion_value'])} | {_r(r['target_roas'])} |")
     out.append(f"| **합계** | {_w(s['ad_cost'])} | {_w(tot)} | | 100% | {_w(s['next_expected_conversion_value'])} | "
                f"{_r(_roas(s['next_expected_conversion_value'], tot))} |")
+    adjusted = [r for r in rows if r.get("allocation_note")]
+    if adjusted:
+        out += ["", "배분 조정(판정 폭과 다르게 배분한 매체, 판정은 효율 판정 그대로):"]
+        out += [f"- {r['name']}: {r['allocation_note']}" for r in adjusted]
     return "\n".join(out)
 
 
@@ -393,6 +444,7 @@ def plan_document(res, data, month):
             "decision": r["decision"], "target_roas": r["target_roas"],
             "target_conversion_value": r["expected_conversion_value"],
             "breakeven_roas": r["breakeven_roas"], "margin_basis": r["margin_basis"],
+            **({"allocation_note": r["allocation_note"]} if r.get("allocation_note") else {}),
         } for r in rows],
         "context": data.get("context") or {},
         "history": data.get("history") or [],
