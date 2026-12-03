@@ -178,12 +178,12 @@ def track(plan, actual):
     roas_rows = [r for r in spend_rows if r["conversion_value"] is not None]
     tot_budget = sum(r["budget"] for r in spend_rows)
     tot_spent = sum(r["spent"] for r in spend_rows)
+    # 월초 계획에서 값 미수집으로 보류해 목표가 없는 계획 매체는 합계 ROAS·목표 ROAS 양쪽에서 뺀다(분자·분모를 맞춘다).
+    roas_rows = [r for r in roas_rows if r["decision"] is None or _has(r["target_conversion_value"])]
     tot_conv = sum(r["conversion_value"] for r in roas_rows)
     roas_spent = sum(r["spent"] for r in roas_rows)
-    # 목표 ROAS 는 합계 ROAS 와 같은 매체 범위에서, 목표 전환매출이 있는 매체끼리 분자·분모를 맞춘다.
-    target_rows = [r for r in roas_rows if _has(r["target_conversion_value"])] if incomplete else roas_rows
-    tot_target_conv = sum(_n(r["target_conversion_value"]) for r in target_rows)
-    tot_target_budget = sum(r["budget"] for r in target_rows)
+    tot_target_conv = sum(_n(r["target_conversion_value"]) for r in roas_rows)
+    tot_target_budget = sum(r["budget"] for r in roas_rows)
     mode = "결산" if closing else "주간 점검"
     summary = {
         "month": month, "as_of": actual["as_of"], "mode": f"{mode}(잠정)" if closing and incomplete else mode,
