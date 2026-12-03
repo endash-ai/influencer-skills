@@ -449,11 +449,17 @@ def compute(data):
     return {"summary": summary, "channels": unc_rows + rows}
 
 
-def _signed_pct(chg):
-    # 0이 아닌데 반올림하면 0%가 되는 변화(0.5% 미만)는 소수 첫째 자리까지 쓴다.
-    if chg != 0 and abs(chg) < 0.005:
-        return f"{chg * 100:+.1f}%"
-    return f"{chg * 100:+.0f}%"
+def _signed_pct(chg, amount=None):
+    """증감 칸. 0이 아닌 변화(1원 이상)가 반올림으로 0%·0.0%로 보이지 않게 한다:
+    정수 %가 0이면 소수 첫째 자리, 그것도 0이면 '+0.1% 미만'/'-0.1% 미만'."""
+    text = f"{chg * 100:+.0f}%"
+    if amount is not None and abs(amount) < 0.5:
+        return text                      # 실제로 변화가 없음(부동소수점 오차 포함) — 지금 표기 그대로
+    if chg != 0 and float(text[:-1]) == 0:
+        text = f"{chg * 100:+.1f}%"
+        if float(text[:-1]) == 0:
+            text = f"{'+' if chg > 0 else '-'}0.1% 미만"
+    return text
 
 
 def _w(v):
@@ -514,7 +520,7 @@ def to_markdown(res):
         chg = (r["proposed"] / r["ad_cost"] - 1) if r["ad_cost"] else None
         mark = " (배분 조정)" if r.get("allocation_note") else ""
         out.append(f"| {r['name']} | {_w(r['ad_cost'])} | {_w(r['proposed'])} | "
-                   f"{'-' if chg is None else _signed_pct(chg)}{mark} | {_p(r['proposed'] / tot if tot else None)} | "
+                   f"{'-' if chg is None else _signed_pct(chg, r['proposed'] - r['ad_cost'])}{mark} | {_p(r['proposed'] / tot if tot else None)} | "
                    f"{_w(r['expected_conversion_value'])} | {_r(r['target_roas'])} |")
     # 목표 전환매출을 낼 수 없는 매체(값 미수집)는 합계 목표 ROAS 의 분모에서 뺀다.
     target_base = sum(r["proposed"] for r in rows if r["expected_conversion_value"] is not None)
