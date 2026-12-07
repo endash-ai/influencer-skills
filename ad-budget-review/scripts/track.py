@@ -171,7 +171,8 @@ def track(plan, actual):
         seen.add(name)
         a = got.get(name)
         if name in declared or a is None or not _has(a.get("ad_cost")):
-            reason = declared.get(name) or ("실적에 행이 없음" if a is None else "광고비 값이 비어 있음")
+            # 실적이 밝힌 이유 → 없으면 계획 파일의 이유(행이 없을 때) → 일반 문구 (QA-E3-4)
+            reason = declared.get(name) or ((plan_reason or "실적에 행이 없음") if a is None else "광고비 값이 비어 있음")
             rows.append({
                 "name": name, "decision": None, "budget": None, "spent": None, "spent_ratio": None,
                 "projected": None, "pace": None, "roas": None, "platform_roas": None,
@@ -253,9 +254,18 @@ def track(plan, actual):
         summary["uncollected_count"] = len([r for r in missing if not r.get("planned_uncollected")])
         summary["uncollected_unbudgeted_count"] = len([r for r in missing if r.get("planned_uncollected")])
         summary["uncollected_unplanned"] = [n for n, _ in unplanned_declared]
+        budgeted_missing = [r for r in missing if not r.get("planned_uncollected")]
+        planned_missing = [r for r in missing if r.get("planned_uncollected")]
+        # 계획 때도 미수집이던 매체는 매체마다 줄을 만들지 않고 이유별로 묶어 한 줄로 알린다(QA-E3-4).
+        by_reason = {}
+        for r in planned_missing:
+            by_reason.setdefault(r["uncollected_reason"], []).append(r["name"])
+        planned_line = ([f"계획 때도 미수집이던 {len(planned_missing)}개 매체가 이번에도 수집되지 않아 판단하지 않았습니다: "
+                         + " · ".join(f"{', '.join(ns)}({why})" for why, ns in by_reason.items()) + "."]
+                        if planned_missing else [])
         summary["warnings"] = [
             f"{r['name']} 실적이 수집되지 않았습니다({r['uncollected_reason']}). 이 매체는 판단하지 않았고 합계에서 뺐습니다. "
-            "수집을 복구한 뒤 다시 점검하세요." for r in missing] + [
+            "수집을 복구한 뒤 다시 점검하세요." for r in budgeted_missing] + planned_line + [
             f"{r['name']} 전환매출이 수집되지 않았습니다({r['uncollected_reason']}). 이 매체의 ROAS는 판단하지 않았고 "
             "합계 ROAS에서 뺐습니다" + ("(광고비는 계획 때 미수집 매체로 따로 적었습니다)" if r in unbudgeted
                                      else "(광고비는 쓴 돈 합계에 넣었습니다)") +

@@ -581,8 +581,12 @@ def build_track(src, ov, plan, period, rows):
             c["id"] = cid
             out_rows.append(c)
             continue
-        if not is_budgeted:
-            continue  # 계획 때 미수집 매체가 이번에도 없으면 track.py 가 미수집으로 둔다
+        if not is_budgeted and status == "ok":
+            # 계획 때 미수집 매체가 이제 수집되는데 행이 없으면 집행이 없던 것이다(예산 없는 0 행).
+            note_collection(name, status, last, False)
+            out_rows.append({"name": name, "ad_cost": 0, "conversion_value": 0, "conversions": 0, "id": cid})
+            continue
+        # 계획 때 미수집 매체도 이번 수집 상태로 이유를 넘긴다(track.py 가 그 이유로 한 번만 알린다, QA-E3-4).
         if status == "unknown":
             unc.append({"name": name, "reason": "연결을 찾지 못함", "id": cid})
         elif status == "none":
