@@ -626,6 +626,7 @@ def build_track(src, ov, plan, period, rows):
         if not is_budgeted and status == "ok":
             # 계획 때 미수집 매체가 이제 수집되는데 행이 없으면 집행이 없던 것이다(예산 없는 0 행).
             note_collection(name, status, last, False)
+            other_accounts(cid, ov)  # v1 규칙 4: 행이 없는 매체의 비연결 계정 알림(QA-R2-3)
             out_rows.append({"name": name, "ad_cost": 0, "conversion_value": 0, "conversions": 0, "id": cid})
             continue
         # 계획 때 미수집 매체도 이번 수집 상태로 이유를 넘긴다(track.py 가 그 이유로 한 번만 알린다, QA-E3-4).
@@ -639,6 +640,7 @@ def build_track(src, ov, plan, period, rows):
             other_accounts(cid, ov)
         else:
             note_collection(name, status, last, False)
+            other_accounts(cid, ov)  # v1 규칙 4: 행이 없는 매체의 비연결 계정 알림(QA-R2-3)
             out_rows.append({"name": name, "ad_cost": 0, "conversion_value": 0, "conversions": 0, "id": cid})
     extra = []
     for r in rows:
