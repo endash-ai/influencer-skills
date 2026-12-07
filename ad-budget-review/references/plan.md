@@ -35,6 +35,7 @@ C(결산)에서 이어져 왔으면 결산 때 받은 지난달 광고(매체별
 
 - 1번의 광고 매입 VAT 칸(`formula(ad_input_vat)`과 `formulas`)은 정식 지표가 생기면 이 한 줄만 바뀐다.
 - 5번의 상위 매체는 3번 결과에서 광고비 상위(합쳐서 광고비의 80%까지, 최대 4개)의 `ad_channel_id`다. 포화 판정용이고 나머지 매체는 "모름"이다. 담당자가 빨리 달라고 하거나 호출이 8번에 가까우면 4·5번은 건너뛴다(포화 "모름", 늘림 폭 +20% 제한은 같다).
+- **일별(5번, 고정 툴 4번)은 부르면 저장해 `--daily`(`--ad-report-daily`)로 넘긴다. 넘기지 않을 거면 부르지 않는다.** 일별 때문에 스크립트가 멈추면(행 수가 `total_rows`와 다름, 키 없음) 일별을 빼고 한 번 더 돌리고, 답에 `일별 자료를 온전히 저장하지 못해 포화는 판단하지 않았습니다.`를 적는다. 일별 하나 때문에 계획 전체를 멈추지 않는다.
 - 브랜드별로 짤 때는 1~5번에 같은 브랜드 필터를 건다.
 
 ### 고정 툴 경로 (`cigro_bi_report`가 없는 연결)
@@ -53,13 +54,17 @@ C(결산)에서 이어져 왔으면 결산 때 받은 지난달 광고(매체별
 
 ## 3. 계산
 
-저장한 응답을 변환하고 계산한다.
+저장한 응답을 변환하고 계산한다. 두 명령을 **따로 한 번씩** 부른다. `{스킬}`은 이 스킬 폴더, `{임시}`는 응답을 저장한 임시 폴더, `{작업}`은 작업 폴더의 전체 경로다.
 
 ```
-python3 scripts/from_mcp.py --mode plan --overview overview.json \
-  --pnl pnl.json --margin margin.json --ad ad.json [--ad-prev ad-prev.json] [--daily daily.json] --out input.json
-python3 scripts/budget.py input.json --plan-out 광고예산-YYYY-MM.md --month YYYY-MM
+python3 {스킬}/scripts/from_mcp.py --mode plan --overview {임시}/overview.json --pnl {임시}/pnl.json --margin {임시}/margin.json --ad {임시}/ad.json [--ad-prev {임시}/ad-prev.json] [--daily {임시}/daily.json] --out {임시}/input.json
 ```
+
+```
+python3 {스킬}/scripts/budget.py {임시}/input.json --plan-out {작업}/광고예산-YYYY-MM.md --month YYYY-MM
+```
+
+계획 파일은 작업 폴더에, 나머지는 임시 폴더에 둔다. 같은 이름의 계획 파일이 있으면 덮어쓰기 전에 묻고, 답 끝에 `계획 파일: {전체 경로}. 다음 점검·결산 때 이 파일이 필요합니다.`를 적는다(SKILL.md 3절).
 
 고정 툴 경로는 첫 줄의 응답 인자만 다르다: `--profit-summary profit.json --ad-report ad.json [--ad-report-prev ad-prev.json] [--ad-report-daily daily-1.json …]`. 두 경로의 인자를 섞으면 스크립트가 멈춘다.
 

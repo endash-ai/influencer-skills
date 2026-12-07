@@ -4,7 +4,7 @@
 
 ## 1. 데이터 받기
 
-계획 파일의 `month`가 그 달이다. overview는 SKILL.md 0절에서 이미 불러 저장했다(`today_kst`가 오늘이다).
+계획 파일은 담당자가 준 파일 → 작업 폴더의 `광고예산-{그 달}*.md` 순서로 찾는다. 없으면 달라고 하고, 둘 이상이면 어느 것인지 묻는다. 임시 폴더나 다른 곳을 뒤지지 않는다(SKILL.md 3절). 계획 파일의 `month`가 그 달이다. overview는 SKILL.md 0절에서 이미 불러 저장했다(`today_kst`가 오늘이다).
 
 **기간 끝(기준 날짜) = `min(그 달 말일, 오늘 − 1일)`.** 이 날이 실적의 `as_of`가 된다. 기간은 "그 달 1일 ~ 기준 날짜"다.
 
@@ -26,9 +26,14 @@ BI 경로 (`cigro_bi_report`, dataset id는 catalog에서 이름으로 찾은 �
 
 ## 2. 계산
 
+두 명령을 **따로 한 번씩** 부른다(경로 표기는 `plan.md` 3절과 같다. `{계획}`은 찾은 계획 파일의 전체 경로).
+
 ```
-python3 scripts/from_mcp.py --mode track --plan 광고예산-YYYY-MM.md --overview overview.json --ad ad.json [--pnl pnl.json] --out actual.json
-python3 scripts/track.py 광고예산-YYYY-MM.md actual.json
+python3 {스킬}/scripts/from_mcp.py --mode track --plan {계획} --overview {임시}/overview.json --ad {임시}/ad.json [--pnl {임시}/pnl.json] --out {임시}/actual.json
+```
+
+```
+python3 {스킬}/scripts/track.py {계획} {임시}/actual.json
 ```
 
 고정 툴 경로는 `--ad ad.json [--pnl pnl.json]` 대신 `--ad-report ad.json [--profit-summary profit.json]`이다.
