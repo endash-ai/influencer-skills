@@ -32,9 +32,10 @@ from decimal import ROUND_HALF_UP, Decimal
 
 # 광고 매입 VAT 칸. 정식 지표 이름이 오면 이 한 줄만 바꾼다(설계 ADB-007 v1.3 2.6).
 AD_VAT_COLUMN = "formula(ad_input_vat)"
-# 마지막 수집일(KST)이 기간 끝보다 이 일수를 넘게 이르면 수집 중단(미수집), 1일 ~ 이 일수면 알림만(설계 v1.4 1절).
-# 0 = 하루라도 이르면 미수집(재훈님 결정 2026-12-07). 0 이면 알림 갈래는 나오지 않는다.
-COLLECTION_GRACE_DAYS = 0
+# 수집 중단: connected 계정 중 하나라도 마지막 수집일(KST)이 기간 끝보다 이르면 미수집(여유 없음, 재훈님 결정
+# 2026-12-07, 설계 v1.5 1절). 마지막 수집일이 기간 끝과 같은 날이면 정상으로 본다(True). False 로 바꾸면
+# 기간 끝 다음 날 이후에 수집된 매체만 정상이다.
+COLLECTION_SAME_DAY_OK = True
 
 PAYMENT, CM, EXTRA, AD_COST = ("metric(payment_amount)", "metric(contribution_margin)",
                               "metric(extra_revenue)", "metric(ad_cost)")
@@ -247,11 +248,12 @@ def check_periods(today, responses, compared):
     for arg, p in responses:
         if p is None:
             raise Stop(f"{arg} 응답에서 조회 기간을 읽지 못했습니다.")
+    yesterday = today - dt.timedelta(days=1)
     for arg, p in responses:
         end = day(p["to"], f"{arg} 기간")
-        if end > today:
-            raise Stop(f"조회 기간 끝({end})이 오늘({today})보다 뒤입니다. "
-                       f"기간 끝을 {today} 이전으로 바꿔 다시 불러 주세요.")
+        if end >= today:
+            raise Stop(f"조회 기간 끝({end})이 아직 끝나지 않은 날입니다. "
+                       f"기간 끝을 {yesterday} 이하로 바꿔 다시 불러 주세요.")
     fmt = lambda p: f"{p['from']} ~ {p['to']}"
     ad = [(a, p) for a, p in compared if a in ("--ad", "--ad-report")]
     for arg, p in compared:
@@ -430,7 +432,7 @@ def display_name(row, ov):
 
 
 def collection(cid, ov, end):
-    """('ok'|'lag'|'stopped'|'none'|'unknown', 마지막 수집일). connected 계정만 본다(v1 규칙 1·4, v1.4 여유)."""
+    """('ok'|'stopped'|'none'|'unknown', 마지막 수집일). connected 계정만 본다(v1 규칙 1·4, v1.5 1절)."""
     c = ov["channels"].get(cid)
     if c is None:
         return "unknown", None
@@ -440,10 +442,9 @@ def collection(cid, ov, end):
     if any(not a.get("last_collected_at") for a in connected):
         return "stopped", None
     last = min(kst_date(a["last_collected_at"]) for a in connected)
-    lag = (end - last).days
-    if lag > COLLECTION_GRACE_DAYS:
+    if last < end or (last == end and not COLLECTION_SAME_DAY_OK):
         return "stopped", last
-    return ("lag" if lag >= 1 else "ok"), last
+    return "ok", last
 
 
 def stop_reason(last):
@@ -458,9 +459,7 @@ def other_accounts(cid, ov):
 
 
 def note_collection(name, status, last, has_row):
-    if status == "lag":
-        note(f"{name}: 마지막 수집 {last}. 그 뒤 광고비가 빠졌을 수 있습니다.")
-    elif status == "stopped" and has_row:
+    if status == "stopped" and has_row:
         note(f"{name}: {stop_reason(last)}. 행은 그대로 두었지만 값이 일부만 수집됐을 수 있습니다.")
 
 
