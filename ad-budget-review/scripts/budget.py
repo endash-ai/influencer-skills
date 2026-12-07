@@ -12,6 +12,8 @@ cigro MCP 툴 결과에서 옮겨 적은 숫자(JSON)를 받아 같은 규칙으
   python3 budget.py --example                                    # 입력 예시 출력
 
 입력의 context(담당자가 알려 준 매체 사정)와 history(지난 결산 요약)는 계산에 쓰지 않고 계획 파일로 그대로 넘긴다.
+입력은 scripts/from_mcp.py --mode plan 으로 만든다. 그 출력의 channels[].id·uncollected[].id(채널 id)와
+source(bi|fixed)도 계산에 쓰지 않고 계획 파일로 넘기기만 한다.
 
 입력 형식은 --example 참고. 금액은 원 단위 숫자.
 """
@@ -540,6 +542,9 @@ def plan_document(res, data, month):
     """계획 파일: 사람이 읽는 요약 + 스크립트가 읽는 JSON 블록(track.py 가 읽는다)."""
     s, rows = res["summary"], res["channels"]
     per = s.get("period") or {}
+    # from_mcp.py 가 붙인 매체 id(채널 id)와 출처(source: bi|fixed)는 계산에 쓰지 않고 계획 파일로 넘기기만 한다.
+    ids = {str(c["name"]): c["id"] for c in (data.get("channels") or []) + (data.get("uncollected") or [])
+           if isinstance(c, dict) and c.get("name") and c.get("id")}
     plan = {
         "version": 1,
         "month": month,
@@ -554,6 +559,7 @@ def plan_document(res, data, month):
             "target_conversion_value": r["expected_conversion_value"],
             "breakeven_roas": r["breakeven_roas"], "margin_basis": r["margin_basis"],
             **({"allocation_note": r["allocation_note"]} if r.get("allocation_note") else {}),
+            **({"id": ids[r["name"]]} if r["name"] in ids else {}),
         } for r in rows if r["decision"] != "미수집"],
         "context": data.get("context") or {},
         "history": data.get("history") or [],
@@ -561,7 +567,9 @@ def plan_document(res, data, month):
     }
     declared = [u for u in (s.get("uncollected") or []) if u["name"] in {r["name"] for r in rows if r["decision"] == "미수집"}]
     if declared:
-        plan["uncollected"] = declared
+        plan["uncollected"] = [dict(u, **({"id": ids[u["name"]]} if u["name"] in ids else {})) for u in declared]
+    if data.get("source"):
+        plan["source"] = data["source"]
     lines = [f"# 광고 예산 계획 {month}", "",
              f"- 브랜드: {plan['brand']} / 기준 기간: {per.get('from', '?')} ~ {per.get('to', '?')}",
              f"- 총예산: {_w(plan['total_budget'])}원 / 손익분기 ROAS: {_r(plan['breakeven_blended_roas'])}", "",

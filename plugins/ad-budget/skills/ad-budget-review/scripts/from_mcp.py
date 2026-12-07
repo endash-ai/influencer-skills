@@ -1,0 +1,716 @@
+#!/usr/bin/env python3
+"""cigro MCP 리포트 응답을 budget.py 입력 / track.py 실적(actual.json)으로 바꾼다.
+
+모델이 숫자를 옮겨 적지 않게, 툴 응답을 파일로 저장해 이 스크립트에 넘긴다. 표준 라이브러리만 쓴다.
+네트워크 없음. 파일은 --out 을 줄 때만 쓰고, 오류로 멈추면 쓰지 않는다. 알림·경고는 표준 오류로 낸다.
+
+경로 둘 중 하나의 인자만 준다(섞으면 오류).
+  BI 경로 (cigro_bi_report 응답, JSON 또는 받은 글 그대로):
+    --pnl 손익 일별 · --margin 손익 일별(빠름) · --ad 광고 일별(매체별)
+    --ad-prev 지난 기간 광고 일별(매체별, 선택) · --daily 광고 일별(날짜×매체, 선택)
+  고정 툴 경로 (JSON 만):
+    --profit-summary cigro_profit_summary · --ad-report cigro_ad_report(group_by=channel)
+    --ad-report-prev 지난 기간(선택) · --ad-report-daily group_by=date, 매체마다 하나(선택, 여러 번)
+공통:
+  --mode plan|track    plan: budget.py 입력 / track: track.py 실적
+  --overview 파일      cigro_workspace_overview 응답(JSON, 필수)
+  --plan 파일          track 모드의 계획 파일(광고예산-YYYY-MM.md)
+  --today YYYY-MM-DD   오늘 날짜 덮어쓰기(시험용). 없으면 overview 의 today_kst
+  --out 파일           결과 JSON 을 쓸 파일(없으면 표준 출력)
+
+사용:
+  python3 from_mcp.py --mode plan --overview ov.json --pnl pnl.json --margin margin.json --ad ad.json --out input.json
+  python3 from_mcp.py --mode track --plan 광고예산-2026-12.md --overview ov.json --ad ad.json --pnl pay.json --out actual.json
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import re
+import sys
+from decimal import ROUND_HALF_UP, Decimal
+
+# 광고 매입 VAT 칸. 정식 지표 이름이 오면 이 한 줄만 바꾼다(설계 ADB-007 v1.3 2.6).
+AD_VAT_COLUMN = "formula(ad_input_vat)"
+# 마지막 수집일(KST)이 기간 끝보다 이 일수를 넘게 이르면 수집 중단(미수집), 1일 ~ 이 일수면 알림만(설계 v1.4 1절).
+# 0 = 하루라도 이르면 미수집(재훈님 결정 2026-12-07). 0 이면 알림 갈래는 나오지 않는다.
+COLLECTION_GRACE_DAYS = 0
+
+PAYMENT, CM, EXTRA, AD_COST = ("metric(payment_amount)", "metric(contribution_margin)",
+                              "metric(extra_revenue)", "metric(ad_cost)")
+COGS_PCT, CONV_VALUE, CONVERSIONS = "metric(cogs_coverage_pct)", "metric(conversion_value)", "metric(conversions)"
+CH_ID, CH_CODE, DATE = "ad_channel_id", "ad_channel", "date"
+BI_ARGS = ("--pnl", "--margin", "--ad", "--ad-prev", "--daily")
+FIXED_ARGS = ("--profit-summary", "--ad-report", "--ad-report-prev", "--ad-report-daily")
+KST = dt.timezone(dt.timedelta(hours=9))
+PLAN_START, PLAN_END = "<!-- ad-budget-plan:start -->", "<!-- ad-budget-plan:end -->"
+SHAPE_MISMATCH = "인자와 응답 모양이 맞지 않습니다"
+FIXED_TEXT = "고정 리포트 툴의 응답 데이터(JSON)를 받지 못해 광고 부가세와 원가 매핑률을 읽을 수 없습니다."
+
+
+class Stop(Exception):
+    """변환을 멈춘다. 메시지는 그대로 담당자에게 전한다."""
+
+
+NOTES: list[str] = []
+
+
+def note(msg):
+    NOTES.append(msg)
+
+
+# ---------- 공통: 반올림·날짜 ----------
+
+def won(v):
+    """원 단위 사사오입(0.5 는 올림). 파이썬 round 는 짝수 쪽으로 가므로 쓰지 않는다."""
+    if v is None:
+        return None
+    return int(Decimal(repr(float(v))).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def is_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def day(s, what):
+    try:
+        return dt.date.fromisoformat(str(s)[:10])
+    except ValueError:
+        raise Stop(f"{what}의 날짜({s})를 읽지 못했습니다.")
+
+
+def kst_date(ts):
+    t = str(ts).strip().replace("Z", "+00:00")
+    t = re.sub(r"\.\d+(?=[+-]\d\d:\d\d$|$)", "", t)
+    d = dt.datetime.fromisoformat(t)
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=dt.timezone.utc)
+    return d.astimezone(KST).date()
+
+
+def months(p):
+    a, b = day(p["from"], "기간"), day(p["to"], "기간")
+    out, y, m = [], a.year, a.month
+    while (y, m) <= (b.year, b.month):
+        out.append(f"{y:04d}-{m:02d}")
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    return out
+
+
+# ---------- 공통: 파일 읽기 ----------
+
+def unwrap(obj):
+    """{content, structuredContent} 전체, {result: …} 전체, 또는 structuredContent 객체를 받는다."""
+    for _ in range(3):
+        if isinstance(obj, dict) and isinstance(obj.get("structuredContent"), dict):
+            obj = obj["structuredContent"]
+        elif isinstance(obj, dict) and isinstance(obj.get("result"), dict):
+            obj = obj["result"]
+        else:
+            break
+    return obj
+
+
+def read_file(path, arg):
+    try:
+        text = open(path, encoding="utf-8-sig").read()
+    except OSError as e:
+        raise Stop(f"{arg} 파일을 열지 못했습니다({path}: {e.strerror}).")
+    if text.lstrip().startswith("{"):
+        try:
+            return "json", unwrap(json.loads(text))
+        except json.JSONDecodeError as e:
+            raise Stop(f"{arg} 파일의 JSON 을 읽지 못했습니다({path}: {e.msg}).")
+    return "text", text
+
+
+def shape(obj):
+    if not isinstance(obj, dict):
+        return None
+    if isinstance(obj.get("columns"), list) and isinstance(obj.get("rows"), list):
+        return "bi"
+    if isinstance(obj.get("current"), dict):
+        return "profit"
+    if isinstance(obj.get("rows"), list) and isinstance(obj.get("summary"), dict):
+        return "adreport"
+    if isinstance(obj.get("ad_channels"), list):
+        return "overview"
+    return None
+
+
+HEAD = re.compile(r"^\s*(\d+)행 / 전체 (\d+)행")
+PERIOD = re.compile(r"기간 (\d{4}-\d{2}-\d{2}) ~ (\d{4}-\d{2}-\d{2})")
+NUM = re.compile(r"^-?\d+(\.\d+)?([eE][-+]?\d+)?$")
+
+
+def _cell(s):
+    s = s.strip()
+    if s == "":
+        return None
+    if NUM.match(s):
+        f = float(s)
+        return int(f) if re.match(r"^-?\d+$", s) else f
+    return s
+
+
+def parse_bi_text(text, arg):
+    lines = [l for l in text.splitlines() if l.strip()]
+    first = lines[0] if lines else ""
+    m = HEAD.match(first)
+    if not m:
+        if first.lstrip().startswith("#"):
+            raise Stop(f"{SHAPE_MISMATCH}: {arg} 에는 cigro_bi_report 응답을 주세요.")
+        raise Stop(f"{arg}: BI 리포트 응답이 아닙니다(머리줄 'N행 / 전체 N행'과 표가 없습니다).")
+    shown, total = int(m.group(1)), int(m.group(2))
+    p = PERIOD.search(first)
+    table = [l.strip() for l in lines[1:] if l.strip().startswith("|")]
+    if not table:
+        raise Stop(f"{arg}: BI 리포트 응답이 아닙니다(표가 없습니다).")
+    split = lambda l: [c for c in l.strip().strip("|").split("|")]
+    columns = [c.strip() for c in split(table[0])]
+    body = [l for l in table[1:] if not re.match(r"^\|[\s:|-]+\|$", l)]
+    rows = [[_cell(c) for c in split(l)] for l in body]
+    return {"form": "text", "arg": arg, "columns": columns, "rows": rows,
+            "period": {"from": p.group(1), "to": p.group(2)} if p else None,
+            "truncated": shown < total, "reflected_header": "최근 반영" in first,
+            "coverage": None, "data_freshness": None, "formula_errors": {}, "redacted_columns": []}
+
+
+def read_bi(path, arg):
+    form, obj = read_file(path, arg)
+    if form == "text":
+        return parse_bi_text(obj, arg)
+    kind = shape(obj)
+    if kind in ("profit", "adreport"):
+        raise Stop(f"{SHAPE_MISMATCH}: {arg} 에는 cigro_bi_report 응답을 주세요(고정 리포트 툴 응답이 왔습니다).")
+    if kind != "bi":
+        raise Stop(f"{arg}: BI 리포트 응답이 아닙니다(columns·rows 가 없습니다).")
+    p = obj.get("period") or {}
+    total = obj.get("total_rows")
+    return {"form": "json", "arg": arg, "columns": [str(c) for c in obj["columns"]], "rows": obj["rows"],
+            "period": {"from": p["from"], "to": p["to"]} if p.get("from") and p.get("to") else None,
+            "truncated": bool(obj.get("truncated")) or (is_num(total) and total > len(obj["rows"])),
+            "reflected_header": None, "coverage": obj.get("coverage"),
+            "data_freshness": obj.get("data_freshness"), "formula_errors": obj.get("formula_errors") or {},
+            "redacted_columns": obj.get("redacted_columns") or []}
+
+
+def read_fixed(path, arg, want):
+    form, obj = read_file(path, arg)
+    if form == "text":
+        if HEAD.match(obj.lstrip().splitlines()[0] if obj.strip() else ""):
+            raise Stop(f"{SHAPE_MISMATCH}: {arg} 에는 고정 리포트 툴 응답을 주세요(BI 리포트 응답이 왔습니다).")
+        raise Stop(FIXED_TEXT)
+    kind = shape(obj)
+    if kind != want:
+        raise Stop(f"{SHAPE_MISMATCH}: {arg} 에 " +
+                   ("BI 리포트 응답이 왔습니다." if kind == "bi" else "다른 툴의 응답이 왔습니다."))
+    p = obj.get("period") or {}
+    obj["_period"] = {"from": p["from"], "to": p["to"]} if p.get("from") and p.get("to") else None
+    obj["_arg"] = arg
+    return obj
+
+
+def read_overview(path, today_arg):
+    form, obj = read_file(path, "--overview")
+    if form != "json" or shape(obj) != "overview":
+        raise Stop("overview 응답 데이터(JSON)를 받지 못했습니다. cigro_workspace_overview 결과를 그대로 저장해 주세요.")
+    chans = {}
+    for c in obj["ad_channels"]:
+        cid = c.get("channel_id")
+        if cid:
+            chans[str(cid)] = {"name": str(c.get("channel") or cid), "accounts": c.get("accounts") or []}
+    today = today_arg or obj.get("today_kst")
+    if not today:
+        raise Stop("오늘 날짜를 확인하지 못했습니다.")
+    return {"channels": chans, "today": day(today, "오늘 날짜")}
+
+
+def read_plan(path):
+    try:
+        text = open(path, encoding="utf-8").read()
+    except OSError as e:
+        raise Stop(f"--plan 파일을 열지 못했습니다({path}: {e.strerror}).")
+    if PLAN_START not in text or PLAN_END not in text:
+        raise Stop("계획 파일에서 계획 블록을 찾지 못했습니다. budget.py --plan-out 으로 만든 파일을 주세요.")
+    block = text.split(PLAN_START, 1)[1].split(PLAN_END, 1)[0]
+    m = re.search(r"```json\s*(.*?)```", block, re.S)
+    try:
+        return json.loads(m.group(1) if m else block)
+    except json.JSONDecodeError as e:
+        raise Stop(f"계획 블록의 JSON 을 읽지 못했습니다({e.msg}).")
+
+
+# ---------- 공통: 기간·결제금액 검사 (규칙 9·10·11, 다른 검사보다 먼저) ----------
+
+def check_periods(today, responses, compared):
+    for arg, p in responses:
+        if p is None:
+            raise Stop(f"{arg} 응답에서 조회 기간을 읽지 못했습니다.")
+    for arg, p in responses:
+        end = day(p["to"], f"{arg} 기간")
+        if end > today:
+            raise Stop(f"조회 기간 끝({end})이 오늘({today})보다 뒤입니다. "
+                       f"기간 끝을 {today} 이전으로 바꿔 다시 불러 주세요.")
+    fmt = lambda p: f"{p['from']} ~ {p['to']}"
+    ad = [(a, p) for a, p in compared if a in ("--ad", "--ad-report")]
+    for arg, p in compared:
+        if ad and (p["from"], p["to"]) != (ad[0][1]["from"], ad[0][1]["to"]):
+            raise Stop(f"손익({fmt(p)})과 광고({fmt(ad[0][1])})의 기간이 다릅니다.")
+
+
+def check_reflected(t):
+    """손익·손익(빠름) BI 응답: 반영 전이면 멈춘다(v1 규칙 5, v1.2 3.2). 기간 검사 뒤에 한다."""
+    ms = months(t["period"])
+    stop = f"판매 숫자가 아직 반영되지 않았습니다({', '.join(ms)}). 반영이 끝난 뒤 다시 시도하세요."
+    fr = t["data_freshness"]
+    if isinstance(fr, dict):
+        pending = [m for m in (fr.get("pending_months") or []) if m in ms]
+        if fr.get("status") == "not_ready" or pending:
+            raise Stop(stop.replace(", ".join(ms), ", ".join(pending or ms)))
+    if not t["rows"]:
+        raise Stop(stop)
+    if t["form"] == "text":
+        if not t["reflected_header"]:
+            raise Stop(stop)
+        msg = "판매 숫자의 반영 상태는 확인하지 못했습니다."
+        if msg not in NOTES:
+            note(msg)
+
+
+# ---------- BI 표에서 값 꺼내기 ----------
+
+def col(t, name, why):
+    if name in t["columns"]:
+        return t["columns"].index(name)
+    raise Stop(f"{name}을 받지 못했습니다. {why}")
+
+
+def one_row(t):
+    if len(t["rows"]) != 1:
+        raise Stop(f"{t['arg']} 응답이 {len(t['rows'])}행입니다. 묶지 않고(group_by 없이) 한 행으로 다시 불러 주세요.")
+    return t["rows"][0]
+
+
+def payment_of(value):
+    """규칙 11 재료: 결제금액이 숫자이고 0보다 크면 그 값, 아니면 None."""
+    return value if is_num(value) and value > 0 else None
+
+
+def bi_totals(pnl, margin):
+    perm = "손익(원가) 권한을 확인하세요."
+    row = one_row(pnl)
+    idx = {c: col(pnl, c, perm) for c in (PAYMENT, CM, EXTRA, AD_COST)}
+    vat_name = AD_VAT_COLUMN[AD_VAT_COLUMN.find("(") + 1:-1]
+    if vat_name in pnl["formula_errors"] or AD_VAT_COLUMN in pnl["redacted_columns"]:
+        raise Stop(f"광고 매입 VAT 칸({AD_VAT_COLUMN})을 받지 못했습니다. 광고 부가세를 0으로 두고 계산하지 않습니다.")
+    vat_i = col(pnl, AD_VAT_COLUMN, "광고 부가세를 0으로 두고 계산하지 않습니다.")
+    for c, i in idx.items():
+        if c != PAYMENT and not is_num(row[i]):
+            raise Stop(f"{c}을 받지 못했습니다. {perm}")
+    if not is_num(row[vat_i]):
+        raise Stop(f"광고 매입 VAT 칸({AD_VAT_COLUMN})이 숫자가 아닙니다. 광고 부가세를 0으로 두고 계산하지 않습니다.")
+    rate = cogs_rate(margin)
+    return {"actual_payment": won(row[idx[PAYMENT]]), "contribution_margin": won(row[idx[CM]]),
+            "extra_revenue": won(row[idx[EXTRA]]), "cogs_mapping_rate": rate,
+            "pnl_ad_cost": won(row[idx[AD_COST]]), "pnl_ad_vat": won(row[vat_i])}
+
+
+def cogs_rate(margin):
+    """원가 매핑률은 칸에서 읽는다. JSON 이면 coverage 값이 함께 오고, 칸이 없으면 그 값을 쓴다(v1.2 3.2)."""
+    cov = (margin.get("coverage") or {}).get("cogs_coverage_pct") if isinstance(margin.get("coverage"), dict) else None
+    v = None
+    if COGS_PCT in margin["columns"] and margin["rows"]:
+        v = one_row(margin)[margin["columns"].index(COGS_PCT)]
+    if is_num(v):
+        if is_num(cov) and abs(round(v, 2) - cov) > 0.01:
+            note(f"원가 매핑률이 표({v:.2f}%)와 coverage({cov:.2f}%)에서 다르게 왔습니다. 표 값을 썼습니다.")
+    elif is_num(cov):
+        v = cov
+    else:
+        raise Stop("원가 매핑률을 받지 못했습니다.")
+    return round(v / 100, 4)
+
+
+def bi_channel_rows(t, need_conv=True):
+    why = "광고 일별 호출의 columns 에 이 칸을 넣었는지 확인하세요."
+    if t["truncated"]:
+        raise Stop(f"{t['arg']} 응답이 잘렸습니다(전체 행보다 적게 왔습니다). limit 을 늘리거나 다음 page 까지 받아 주세요.")
+    ii = col(t, CH_ID, why)
+    ic = col(t, CH_CODE, why) if need_conv else (t["columns"].index(CH_CODE) if CH_CODE in t["columns"] else None)
+    ia, iv = col(t, AD_COST, why), col(t, CONV_VALUE, why)
+    ik = col(t, CONVERSIONS, why) if need_conv else None
+    out = []
+    for r in t["rows"]:
+        out.append({"id": str(r[ii]), "aliases": [str(r[ic])] if ic is not None and r[ic] is not None else [],
+                    "ad_cost": r[ia] if is_num(r[ia]) else None,
+                    "conversion_value": r[iv] if is_num(r[iv]) else None,
+                    "conversions": (r[ik] if is_num(r[ik]) else None) if ik is not None else None})
+    return out
+
+
+def bi_daily(t):
+    why = "일별 호출의 columns 에 이 칸을 넣었는지 확인하세요."
+    if t["truncated"]:
+        raise Stop(f"{t['arg']} 응답이 잘렸습니다. limit 을 늘려 다시 불러 주세요.")
+    i_d, ii = col(t, DATE, why), col(t, CH_ID, why)
+    ia, iv = col(t, AD_COST, why), col(t, CONV_VALUE, why)
+    out = {}
+    for r in t["rows"]:
+        out.setdefault(str(r[ii]), []).append({"date": str(r[i_d])[:10], "ad_cost": won(r[ia]) if is_num(r[ia]) else None,
+                                               "conversion_value": won(r[iv]) if is_num(r[iv]) else None})
+    return out
+
+
+# ---------- 고정 툴 응답에서 값 꺼내기 ----------
+
+def fixed_totals(ps):
+    cur, cov = ps["current"], ps.get("coverage") or {}
+    for k in ("contribution_margin", "extra_revenue", "ad_cost"):
+        if not is_num(cur.get(k)):
+            raise Stop(f"손익 요약의 {k}을 받지 못했습니다. 손익(원가) 권한을 확인하세요.")
+    if not is_num(cur.get("ad_vat")):
+        raise Stop("손익 요약의 광고 부가세(ad_vat)를 받지 못했습니다. 광고 부가세를 0으로 두고 계산하지 않습니다.")
+    mapped, total = cov.get("cogs_mapped_lines"), cov.get("total_lines")
+    if not (is_num(mapped) and is_num(total)) or total <= 0:
+        raise Stop("원가 매핑률을 받지 못했습니다.")
+    return {"actual_payment": won(cur["actual_payment"]) if is_num(cur.get("actual_payment")) else None,
+            "contribution_margin": won(cur["contribution_margin"]), "extra_revenue": won(cur["extra_revenue"]),
+            "cogs_mapping_rate": round(mapped / total, 4),
+            "pnl_ad_cost": won(cur["ad_cost"]), "pnl_ad_vat": won(cur["ad_vat"])}
+
+
+def fixed_channel_rows(ar, ov):
+    """고정 광고 툴 매체별 행. id 는 key(채널 id). key 가 overview 에 없고 label 이 overview 이름과
+    글자 그대로 같으면 그 channel_id 를 쓴다(v1.3 2.3, 가정 14 대비)."""
+    if ar.get("next_offset") is not None or (is_num(ar.get("total_groups")) and ar["total_groups"] > len(ar["rows"])):
+        raise Stop(f"{ar['_arg']} 응답이 잘렸습니다(전체 매체보다 적게 왔습니다). limit 을 늘려 다시 불러 주세요.")
+    by_name = {}
+    for cid, c in ov["channels"].items():
+        by_name.setdefault(c["name"], []).append(cid)
+    out = []
+    for r in ar["rows"]:
+        key, label, m = str(r.get("key") or ""), str(r.get("label") or ""), r.get("metrics") or {}
+        cid = key
+        if key not in ov["channels"] and len(by_name.get(label, [])) == 1:
+            cid = by_name[label][0]
+        out.append({"id": cid or label, "aliases": [x for x in (label, key) if x],
+                    "ad_cost": m.get("ad_cost") if is_num(m.get("ad_cost")) else None,
+                    "conversion_value": m.get("conversion_value") if is_num(m.get("conversion_value")) else None,
+                    "conversions": m.get("conversions") if is_num(m.get("conversions")) else None})
+    return out
+
+
+def fixed_daily(files, rows):
+    out = {}
+    for f in files:
+        target = ((f.get("filters") or {}).get("channels") or [None])[0]
+        hit = [r for r in rows if target is not None and str(target) in r["aliases"][:1]]
+        if len(hit) != 1:
+            note(f"{f['_arg']}: 일별 응답의 매체({target})를 매체별 행과 맞추지 못해 쓰지 않았습니다. 그 매체의 포화는 '모름'입니다.")
+            continue
+        days = []
+        for r in f.get("rows") or []:
+            d = str(r.get("key") or r.get("label") or "")[:10]
+            m = r.get("metrics") or {}
+            days.append({"date": d, "ad_cost": won(m.get("ad_cost")) if is_num(m.get("ad_cost")) else None,
+                         "conversion_value": won(m.get("conversion_value")) if is_num(m.get("conversion_value")) else None})
+        out[hit[0]["id"]] = days
+    return out
+
+
+# ---------- 공통: 매체 이름·수집 상태 ----------
+
+def display_name(row, ov):
+    if row["id"] in ov["channels"]:
+        return ov["channels"][row["id"]]["name"]
+    code = row["aliases"][0] if row["aliases"] else row["id"]
+    note(f"{code}: 연결 목록에서 찾지 못한 매체입니다. 수집 상태를 확인하지 못했습니다.")
+    return code
+
+
+def collection(cid, ov, end):
+    """('ok'|'lag'|'stopped'|'none'|'unknown', 마지막 수집일). connected 계정만 본다(v1 규칙 1·4, v1.4 여유)."""
+    c = ov["channels"].get(cid)
+    if c is None:
+        return "unknown", None
+    connected = [a for a in c["accounts"] if a.get("status") == "connected"]
+    if not connected:
+        return "none", None
+    if any(not a.get("last_collected_at") for a in connected):
+        return "stopped", None
+    last = min(kst_date(a["last_collected_at"]) for a in connected)
+    lag = (end - last).days
+    if lag > COLLECTION_GRACE_DAYS:
+        return "stopped", last
+    return ("lag" if lag >= 1 else "ok"), last
+
+
+def stop_reason(last):
+    return f"수집 중단(마지막 수집 {last})" if last else "수집 중단(마지막 수집 기록 없음)"
+
+
+def other_accounts(cid, ov):
+    c = ov["channels"].get(cid)
+    others = [a.get("status") for a in (c["accounts"] if c else []) if a.get("status") != "connected"]
+    if others:
+        note(f"{c['name']}: 연결 중이 아닌 계정이 있습니다({', '.join(str(s) for s in others)}). 그 계정의 광고비는 들어오지 않습니다.")
+
+
+def note_collection(name, status, last, has_row):
+    if status == "lag":
+        note(f"{name}: 마지막 수집 {last}. 그 뒤 광고비가 빠졌을 수 있습니다.")
+    elif status == "stopped" and has_row:
+        note(f"{name}: {stop_reason(last)}. 행은 그대로 두었지만 값이 일부만 수집됐을 수 있습니다.")
+
+
+def zero_conv(name, row):
+    if is_num(row["ad_cost"]) and row["ad_cost"] > 0 and row["conversion_value"] == 0:
+        note(f"{name}: 광고비 {won(row['ad_cost']):,}원에 전환이 0입니다. 전환 수집이 되는 매체인지 확인하세요.")
+
+
+def channel_out(name, row):
+    return {"name": name, "ad_cost": won(row["ad_cost"]), "conversion_value": won(row["conversion_value"]),
+            "conversions": row["conversions"], "id": row["id"]}
+
+
+# ---------- plan / track ----------
+
+def build_plan(src, ov, period, rows, prev, daily):
+    end = day(period["to"], "광고 기간")
+    out_rows, seen = [], set()
+    for r in rows:
+        name = display_name(r, ov)
+        status, last = collection(r["id"], ov, end)
+        note_collection(name, status, last, True)
+        zero_conv(name, r)
+        c = channel_out(name, r)
+        if r["id"] in prev:
+            c["prev"] = prev[r["id"]]
+        if r["id"] in daily:
+            c["daily"] = daily[r["id"]]
+        out_rows.append(c)
+        seen.add(r["id"])
+    unc = []
+    for cid, c in ov["channels"].items():
+        if cid in seen:
+            continue
+        status, last = collection(cid, ov, end)
+        if status == "stopped":
+            unc.append({"name": c["name"], "reason": stop_reason(last), "id": cid})
+            other_accounts(cid, ov)
+    total_ad = won(sum(r["ad_cost"] for r in rows if is_num(r["ad_cost"]))) if src["ad_total"] is None else src["ad_total"]
+    totals = dict(src["totals"])
+    totals["ad_cost"] = total_ad
+    out = {"period": {"from": period["from"], "to": period["to"]}, "totals": totals, "channels": out_rows}
+    if unc:
+        out["uncollected"] = unc
+    out["source"] = src["source"]
+    return out
+
+
+def resolve_plan_entry(e, ov, rows):
+    """계획 매체 → 채널 id. id 가 있으면 그것, 없으면 이름을 overview 이름·광고 행 코드/label 과 글자 그대로 견준다."""
+    if e.get("id"):
+        return str(e["id"])
+    name = str(e.get("name") or "")
+    ids = {cid for cid, c in ov["channels"].items() if c["name"] == name}
+    ids |= {r["id"] for r in rows if name in r["aliases"]}
+    return ids.pop() if len(ids) == 1 else None
+
+
+def build_track(src, ov, plan, period, rows):
+    end = day(period["to"], "광고 기간")
+    by_id = {r["id"]: r for r in rows}
+    used, out_rows, unc, unmatched = set(), [], [], []
+    budgeted = [(e, True) for e in plan.get("channels") or []]
+    planned_unc = [(e, False) for e in plan.get("uncollected") or [] if isinstance(e, dict)]
+    for e, is_budgeted in budgeted + planned_unc:
+        name = str(e.get("name") or "")
+        cid = resolve_plan_entry(e, ov, rows)
+        if cid is None or cid in used:
+            if is_budgeted:
+                unmatched.append(name)
+                unc.append({"name": name, "reason": "매체 이름을 맞추지 못함"})
+            continue
+        used.add(cid)
+        r = by_id.get(cid)
+        status, last = collection(cid, ov, end)
+        if r is not None:
+            note_collection(name, status, last, True)
+            zero_conv(name, r)
+            c = channel_out(name, r)
+            c["id"] = cid
+            out_rows.append(c)
+            continue
+        if not is_budgeted:
+            continue  # 계획 때 미수집 매체가 이번에도 없으면 track.py 가 미수집으로 둔다
+        if status == "unknown":
+            unc.append({"name": name, "reason": "연결을 찾지 못함", "id": cid})
+        elif status == "none":
+            unc.append({"name": name, "reason": "연결된 계정이 없음", "id": cid})
+            other_accounts(cid, ov)
+        elif status == "stopped":
+            unc.append({"name": name, "reason": stop_reason(last), "id": cid})
+            other_accounts(cid, ov)
+        else:
+            note_collection(name, status, last, False)
+            out_rows.append({"name": name, "ad_cost": 0, "conversion_value": 0, "conversions": 0, "id": cid})
+    extra = []
+    for r in rows:
+        if r["id"] in used:
+            continue
+        name = display_name(r, ov)
+        status, last = collection(r["id"], ov, end)
+        note_collection(name, status, last, True)
+        zero_conv(name, r)
+        extra.append(channel_out(name, r))
+    for name in unmatched:
+        note(f"계획의 \"{name}\"을 지금 매체 목록에서 찾지 못했습니다. 계획에 없는 매체로 잡힌 것 중에 같은 매체가 있는지 "
+             f"확인하세요: {', '.join(c['name'] for c in extra) or '없음'}.")
+    out = {"as_of": period["to"], "channels": out_rows + extra}
+    pay = src.get("payment")
+    if pay is not None:
+        out["actual_payment"] = pay
+    if unc:
+        out["uncollected"] = unc
+    out["source"] = src["source"]
+    return out
+
+
+# ---------- 인자 ----------
+
+def parse_args(argv):
+    multi = {"--ad-report-daily"}
+    flags = {"--mode", "--overview", "--plan", "--today", "--out", *BI_ARGS, *FIXED_ARGS}
+    opts, i = {"--ad-report-daily": []}, 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-h", "--help"):
+            return None
+        if a not in flags or i + 1 >= len(argv):
+            raise Stop(f"알 수 없는 인자이거나 값이 없습니다: {a}")
+        if a in multi:
+            opts[a].append(argv[i + 1])
+        elif a in opts:
+            raise Stop(f"{a} 를 두 번 주었습니다.")
+        else:
+            opts[a] = argv[i + 1]
+        i += 2
+    return opts
+
+
+def convert(opts):
+    mode = opts.get("--mode")
+    if mode not in ("plan", "track"):
+        raise Stop("--mode 는 plan 또는 track 이어야 합니다.")
+    bi = [a for a in BI_ARGS if a in opts]
+    fixed = [a for a in FIXED_ARGS if opts.get(a)]
+    if bi and fixed:
+        raise Stop(f"두 경로의 응답을 섞을 수 없습니다({', '.join(bi)} 와 {', '.join(fixed)}). "
+                   "cigro_bi_report 응답만, 또는 고정 리포트 툴 응답만 주세요.")
+    if not bi and not fixed:
+        raise Stop("리포트 응답이 없습니다. BI 경로는 --ad, 고정 툴 경로는 --ad-report 가 필요합니다.")
+    path = "bi" if bi else "fixed"
+    need = (["--pnl", "--margin", "--ad"] if mode == "plan" else ["--ad"]) if path == "bi" else \
+        (["--profit-summary", "--ad-report"] if mode == "plan" else ["--ad-report"])
+    need += ["--overview"] + (["--plan"] if mode == "track" else [])
+    missing = [a for a in need if not opts.get(a)]
+    if missing:
+        raise Stop(f"{mode} 모드에 필요한 인자가 없습니다: {', '.join(missing)}")
+    if opts.get("--today"):
+        day(opts["--today"], "--today")
+    plan = read_plan(opts["--plan"]) if mode == "track" else None
+
+    # 1) 파일 읽기와 모양 검사
+    if path == "bi":
+        resp = {a: read_bi(opts[a], a) for a in BI_ARGS if opts.get(a)}
+    else:
+        resp = {a: read_fixed(opts[a], a, "profit" if a == "--profit-summary" else "adreport")
+                for a in ("--profit-summary", "--ad-report", "--ad-report-prev") if opts.get(a)}
+        resp_daily = [read_fixed(f, "--ad-report-daily", "adreport") for f in opts["--ad-report-daily"]]
+    ov = read_overview(opts["--overview"], opts.get("--today"))
+
+    # 2) 규칙 9·10 (기간), 다른 검사보다 먼저
+    if path == "bi":
+        periods = [(a, t["period"]) for a, t in resp.items()]
+        compared = [(a, resp[a]["period"]) for a in ("--pnl", "--margin", "--ad") if a in resp]
+    else:
+        periods = [(a, o["_period"]) for a, o in resp.items()] + [(o["_arg"], o["_period"]) for o in resp_daily]
+        compared = [(a, resp[a]["_period"]) for a in ("--profit-summary", "--ad-report") if a in resp]
+    check_periods(ov["today"], periods, compared)
+    ad_period = (resp["--ad"]["period"] if path == "bi" else resp["--ad-report"]["_period"])
+
+    # 3) 반영 상태(손익 BI 응답) → 규칙 11(결제금액) → 나머지
+    src = {"source": path, "ad_total": None}
+    if path == "bi":
+        for a in ("--pnl", "--margin"):
+            if a in resp:
+                check_reflected(resp[a])
+        pay = None
+        if "--pnl" in resp:
+            pnl = resp["--pnl"]
+            pay = payment_of(one_row(pnl)[col(pnl, PAYMENT, "손익(원가) 권한을 확인하세요.")])
+    else:
+        pay = payment_of(resp["--profit-summary"]["current"].get("actual_payment")) if "--profit-summary" in resp else None
+    has_payment_source = "--pnl" in resp or "--profit-summary" in resp
+    if has_payment_source and pay is None:
+        if mode == "plan":
+            raise Stop("이 기간의 결제금액이 0입니다. 판매가 있는 기간으로 다시 불러 주세요.")
+        note("결제금액이 0으로 와서 넣지 않았습니다.")
+    src["payment"] = won(pay)
+
+    if path == "bi":
+        if mode == "plan":
+            src["totals"] = bi_totals(resp["--pnl"], resp["--margin"])
+        rows = bi_channel_rows(resp["--ad"])
+        prev = {r["id"]: {"ad_cost": won(r["ad_cost"]), "conversion_value": won(r["conversion_value"])}
+                for r in bi_channel_rows(resp["--ad-prev"], need_conv=False)} if "--ad-prev" in resp else {}
+        daily = bi_daily(resp["--daily"]) if "--daily" in resp else {}
+        cov = resp["--ad"]["coverage"]
+        data_to = cov.get("data_to") if isinstance(cov, dict) else None
+    else:
+        if mode == "plan":
+            src["totals"] = fixed_totals(resp["--profit-summary"])
+        ar = resp["--ad-report"]
+        rows = fixed_channel_rows(ar, ov)
+        cur = (ar.get("summary") or {}).get("current") or {}
+        src["ad_total"] = won(cur["ad_cost"]) if is_num(cur.get("ad_cost")) else None
+        prev = {r["id"]: {"ad_cost": won(r["ad_cost"]), "conversion_value": won(r["conversion_value"])}
+                for r in fixed_channel_rows(resp["--ad-report-prev"], ov)} if "--ad-report-prev" in resp else {}
+        daily = fixed_daily(resp_daily, rows)
+        data_to = (ar.get("data_coverage") or {}).get("to")
+    if data_to and day(data_to, "광고 데이터 끝") < day(ad_period["to"], "광고 기간"):
+        note(f"광고 데이터는 {str(data_to)[:10]}까지 있습니다.")
+
+    if mode == "plan":
+        return build_plan(src, ov, ad_period, rows, prev, daily)
+    return build_track(src, ov, plan, ad_period, rows)
+
+
+def main(argv):
+    NOTES.clear()
+    try:
+        opts = parse_args(argv)
+        if opts is None:
+            print(__doc__)
+            return 0
+        out = convert(opts)
+    except Stop as e:
+        for n in NOTES:
+            print(f"알림: {n}", file=sys.stderr)
+        print(f"변환 중단: {e}", file=sys.stderr)
+        return 1
+    text = json.dumps(out, ensure_ascii=False, indent=1) + "\n"
+    if opts.get("--out"):
+        with open(opts["--out"], "w", encoding="utf-8") as f:
+            f.write(text)
+    else:
+        sys.stdout.write(text)
+    for n in NOTES:
+        print(f"알림: {n}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -11,7 +11,9 @@ as_of 가 그 달 마지막 날이면 결산, 아니면 주간 점검으로 본�
 
 actual.json: {"as_of": "2026-12-10", "channels": [{"name", "ad_cost", "conversion_value", "conversions"}],
               "actual_payment": 결제금액(선택, cigro_profit_summary current.actual_payment),
-              "uncollected": [{"name": 매체, "reason": 이유}](선택)}
+              "uncollected": [{"name": 매체, "reason": 이유}](선택),
+              "source": "bi"|"fixed"(선택, from_mcp.py 가 넣는다. 계획 파일의 source 와 다르면 결산에 한 줄)}
+actual.json 은 scripts/from_mcp.py --mode track 으로 만든다(툴 응답을 옮겨 적지 않는다).
 
 값이 없으면 0이 아니라 "미수집"이다. 숫자(0 포함)만 수집된 값으로 본다.
   - 계획 매체인데 channels 에 행이 없거나, ad_cost 가 null·없음, 또는 uncollected 에 있음 → 미수집(매체 전체)
@@ -274,6 +276,10 @@ def track(plan, actual):
     if scale < 1.0:
         summary["notes"].append(f"ROAS는 계획 때처럼 겹친 전환을 깎은 값(플랫폼 보고 × {scale:.2f})입니다. "
                                 f"광고 관리자 화면 숫자와 견주려면 {1 / scale:.2f}배 하세요.")
+
+    # 계획과 실적을 서로 다른 리포트 툴(BI·고정)에서 읽은 달의 결산에는 한 줄을 붙인다(ADB-007 v1.3 2.4).
+    if closing and plan.get("source") and actual.get("source") and plan["source"] != actual["source"]:
+        summary["notes"].append("이번 달 계획과 실적은 서로 다른 리포트 툴에서 읽었습니다.")
 
     if closing:
         # 결산: 판정별로 목표를 얼마나 맞혔는지 → 다음 계획의 기준을 고칠지 판단 근거
