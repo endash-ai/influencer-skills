@@ -42,7 +42,7 @@ C(결산)에서 이어져 왔으면 결산 때 받은 지난달 광고(매체별
 1. `cigro_profit_summary` — 정한 기간, `brands` → `profit.json`
 2. `cigro_ad_report` — 같은 기간, `group_by: channel`, `limit: 50` → `ad.json`
 3. `cigro_ad_report` — 바로 앞 같은 길이 기간, `group_by: channel` → `ad-prev.json`. 매체별 ROAS 추세용이다.
-4. 광고비 상위 매체(합쳐서 광고비의 80%까지, 최대 4개)마다 `cigro_ad_report` — `group_by: date`, `channels: [매체]`, 기간 끝에서 거꾸로 84일, `limit: 92` → `daily-1.json` … 포화 판정용이고, 나머지 매체는 "모름"이다. 담당자가 빨리 달라고 하거나 호출이 11번에 가까우면 건너뛴다.
+4. 광고비 상위 매체(합쳐서 광고비의 80%까지, 최대 4개)마다 `cigro_ad_report` — `group_by: date`, `channels: [그 매체 행의 label]`, 기간 끝에서 거꾸로 84일, `limit: 92` → `daily-1.json` … `channels`에는 2번 응답의 매체별 행에 나온 `label`을 **글자 그대로** 넣는다. 스크립트는 일별 응답을 이 label로만 매체에 맞추므로, id(`key`)나 다른 이름으로 부르면 그 일별은 쓰이지 않고 포화가 "모름"이 된다. 포화 판정용이고, 나머지 매체는 "모름"이다. 담당자가 빨리 달라고 하거나 호출이 11번에 가까우면 건너뛴다.
 
 ### 수집 확인
 

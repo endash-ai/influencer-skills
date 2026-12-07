@@ -2,7 +2,8 @@
 """cigro MCP 리포트 응답을 budget.py 입력 / track.py 실적(actual.json)으로 바꾼다.
 
 모델이 숫자를 옮겨 적지 않게, 툴 응답을 파일로 저장해 이 스크립트에 넘긴다. 표준 라이브러리만 쓴다.
-네트워크 없음. 파일은 --out 을 줄 때만 쓰고, 오류로 멈추면 쓰지 않는다. 알림·경고는 표준 오류로 낸다.
+네트워크 없음. 파일은 --out 을 줄 때만 쓰고, 오류로 멈추면 쓰지 않는다(같은 경로의 예전 파일도 지운다).
+알림·경고는 표준 오류로 낸다. 멈출 때는 `변환 중단: …` 한 줄만 내고 알림은 내지 않는다.
 
 경로 둘 중 하나의 인자만 준다(섞으면 오류).
   BI 경로 (cigro_bi_report 응답, JSON 또는 받은 글 그대로):
@@ -26,6 +27,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import re
 import sys
 from decimal import ROUND_HALF_UP, Decimal
@@ -497,7 +499,8 @@ def build_plan(src, ov, period, rows, prev, daily):
         status, last = collection(cid, ov, end)
         if status == "stopped":
             unc.append({"name": c["name"], "reason": stop_reason(last), "id": cid})
-            other_accounts(cid, ov)
+        # v1 규칙 4: 광고 행이 없는 매체는 연결 중이 아닌 계정을 알린다(연결된 계정이 하나도 없을 때도).
+        other_accounts(cid, ov)
     total_ad = won(sum(r["ad_cost"] for r in rows if is_num(r["ad_cost"]))) if src["ad_total"] is None else src["ad_total"]
     totals = dict(src["totals"])
     totals["ad_cost"] = total_ad
@@ -687,6 +690,33 @@ def convert(opts):
     return build_track(src, ov, plan, ad_period, rows)
 
 
+def out_path(argv):
+    """--out 값(인자 해석이 실패해도 지울 수 있도록 argv 에서 직접 찾는다)."""
+    for i, a in enumerate(argv[:-1]):
+        if a == "--out":
+            return argv[i + 1]
+    return None
+
+
+def remove_stale_out(argv):
+    """멈추면 출력 파일이 없어야 한다(설계). 예전 --out 파일이 남아 다음 단계가 읽지 않게 지운다.
+    --out 이 입력 파일과 같은 파일이면 지우지 않는다."""
+    path = out_path(argv)
+    if not path or not os.path.isfile(path):
+        return
+    for i, a in enumerate(argv):
+        if a != "--out" and (i == 0 or argv[i - 1] != "--out") and os.path.exists(a):
+            try:
+                if os.path.samefile(a, path):
+                    return
+            except OSError:
+                pass
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
 def main(argv):
     NOTES.clear()
     try:
@@ -696,14 +726,16 @@ def main(argv):
             return 0
         out = convert(opts)
     except Stop as e:
-        for n in NOTES:
-            print(f"알림: {n}", file=sys.stderr)
+        # 멈출 때는 멈춤 문장 한 줄만 낸다. 그때까지 모인 알림(반영 미확인 등)은 계산이 없으니 전하지 않는다.
+        remove_stale_out(argv)
         print(f"변환 중단: {e}", file=sys.stderr)
         return 1
     text = json.dumps(out, ensure_ascii=False, indent=1) + "\n"
     if opts.get("--out"):
-        with open(opts["--out"], "w", encoding="utf-8") as f:
+        tmp_out = opts["--out"] + ".tmp"
+        with open(tmp_out, "w", encoding="utf-8") as f:
             f.write(text)
+        os.replace(tmp_out, opts["--out"])
     else:
         sys.stdout.write(text)
     for n in NOTES:
