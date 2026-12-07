@@ -504,6 +504,7 @@ def build_plan(src, ov, period, rows, prev, daily):
     total_ad = won(sum(r["ad_cost"] for r in rows if is_num(r["ad_cost"]))) if src["ad_total"] is None else src["ad_total"]
     totals = dict(src["totals"])
     totals["ad_cost"] = total_ad
+    dedupe_names(out_rows, taken=[u["name"] for u in unc])
     out = {"period": {"from": period["from"], "to": period["to"]}, "totals": totals, "channels": out_rows}
     if unc:
         out["uncollected"] = unc
@@ -511,14 +512,42 @@ def build_plan(src, ov, period, rows, prev, daily):
     return out
 
 
-def resolve_plan_entry(e, ov, rows):
-    """계획 매체 → 채널 id. id 가 있으면 그것, 없으면 이름을 overview 이름·광고 행 코드/label 과 글자 그대로 견준다."""
-    if e.get("id"):
-        return str(e["id"])
+def known_id(cid, ov, rows):
+    return cid in ov["channels"] or any(r["id"] == cid for r in rows)
+
+
+def resolve_plan_entry(e, ov, rows, claimed=frozenset()):
+    """계획 매체 → (채널 id 또는 None, 어떻게 맞췄나: 'id'|'name'|'rename'|'stale').
+
+    id 가 있고 overview 나 광고 행에 있으면 그 id. id 가 없으면 이름을 overview 이름·광고 행 코드/label 과
+    글자 그대로 견준다. id 가 있는데 어디에도 없으면(v1.6.1 5-가) 같은 방법으로 이름으로 한 번 더 찾되,
+    다른 계획 매체가 id 로 차지한 매체(claimed)는 뺀다. 후보가 정확히 하나일 때만 맞춘다."""
+    cid = str(e["id"]) if e.get("id") else None
+    if cid and known_id(cid, ov, rows):
+        return cid, "id"
     name = str(e.get("name") or "")
-    ids = {cid for cid, c in ov["channels"].items() if c["name"] == name}
+    ids = {k for k, c in ov["channels"].items() if c["name"] == name}
     ids |= {r["id"] for r in rows if name in r["aliases"]}
-    return ids.pop() if len(ids) == 1 else None
+    if cid:
+        ids -= set(claimed)
+        return (ids.pop(), "rename") if len(ids) == 1 else (None, "stale")
+    return (ids.pop(), "name") if len(ids) == 1 else (None, "name")
+
+
+def id_tail(cid):
+    return f"(id …{str(cid)[-4:]})"
+
+
+def dedupe_names(rows, taken=(), fixed=0):
+    """v1.6.1 5-다·5-라: 한 파일 안에서 이름이 겹치지 않게 한다. rows[:fixed](계획과 맞은 행)는 건드리지 않는다.
+    나머지 행의 이름이 taken(미수집 이름 등)·맞은 행 이름·다른 행 이름과 같으면 이름 뒤에 id 끝 네 글자를 붙인다."""
+    names = [r["name"] for r in rows]
+    fixed_names = set(names[:fixed]) | set(taken)
+    for i in range(fixed, len(rows)):
+        n = names[i]
+        if n in fixed_names or names[fixed:].count(n) > 1:
+            rows[i]["name"] = f"{n} {id_tail(rows[i]['id'])}"
+    return rows
 
 
 def build_track(src, ov, plan, period, rows):
@@ -527,14 +556,21 @@ def build_track(src, ov, plan, period, rows):
     used, out_rows, unc, unmatched = set(), [], [], []
     budgeted = [(e, True) for e in plan.get("channels") or []]
     planned_unc = [(e, False) for e in plan.get("uncollected") or [] if isinstance(e, dict)]
+    claimed = {str(e["id"]) for e, _ in budgeted + planned_unc
+               if e.get("id") and known_id(str(e["id"]), ov, rows)}
     for e, is_budgeted in budgeted + planned_unc:
         name = str(e.get("name") or "")
-        cid = resolve_plan_entry(e, ov, rows)
+        cid, how = resolve_plan_entry(e, ov, rows, claimed)
         if cid is None or cid in used:
             if is_budgeted:
                 unmatched.append(name)
-                unc.append({"name": name, "reason": "매체 이름을 맞추지 못함"})
+                if how == "stale":  # v1.6.1 5-나: id 가 사라졌고 이름으로도 못 맞춤
+                    unc.append({"name": name, "reason": "연결을 찾지 못함", "id": str(e["id"])})
+                else:
+                    unc.append({"name": name, "reason": "매체 이름을 맞추지 못함"})
             continue
+        if how == "rename":
+            note(f"계획의 \"{name}\"은 매체 id 가 바뀌어 이름으로 맞췄습니다.")
         used.add(cid)
         r = by_id.get(cid)
         status, last = collection(cid, ov, end)
@@ -567,6 +603,9 @@ def build_track(src, ov, plan, period, rows):
         note_collection(name, status, last, True)
         zero_conv(name, r)
         extra.append(channel_out(name, r))
+    # v1.6.1 5-다: 계획에 없는 행의 이름이 미수집·맞은 행·다른 행 이름과 겹치면 id 끝 네 글자를 붙인다(track.py 가 이름으로 묶지 않게)
+    merged = dedupe_names(out_rows + extra, taken=[u["name"] for u in unc], fixed=len(out_rows))
+    extra = merged[len(out_rows):]
     for name in unmatched:
         note(f"계획의 \"{name}\"을 지금 매체 목록에서 찾지 못했습니다. 계획에 없는 매체로 잡힌 것 중에 같은 매체가 있는지 "
              f"확인하세요: {', '.join(c['name'] for c in extra) or '없음'}.")
