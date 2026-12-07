@@ -107,9 +107,16 @@ def months(p):
 
 # ---------- 공통: 파일 읽기 ----------
 
+class ErrorResponse(Exception):
+    pass
+
+
 def unwrap(obj):
-    """{content, structuredContent} 전체, {result: …} 전체, 또는 structuredContent 객체를 받는다."""
+    """{content, structuredContent} 전체, {result: …} 전체, 또는 structuredContent 객체를 받는다.
+    툴 오류 응답(isError: true, structuredContent 없음)을 통째로 저장했으면 ErrorResponse."""
     for _ in range(3):
+        if isinstance(obj, dict) and obj.get("isError") is True:
+            raise ErrorResponse()
         if isinstance(obj, dict) and isinstance(obj.get("structuredContent"), dict):
             obj = obj["structuredContent"]
         elif isinstance(obj, dict) and isinstance(obj.get("result"), dict):
@@ -122,6 +129,23 @@ def unwrap(obj):
 def missing_key(arg, key):
     """v1.6.2 1.1: 서버가 늘 주는 키가 저장 파일에 없으면 줄여 저장한 것으로 보고 멈춘다."""
     return Stop(f"저장한 {arg} 응답에 {key}가 없습니다. 응답을 줄이지 말고 다시 저장해 주세요.")
+
+
+def bad_value(arg, key):
+    """dev 6회차(리더 결정 2026-12-07): 판정에 값이 쓰이는 필수 키는 값 모양이 틀려도 멈춘다.
+    키 없음과 문장을 가른다. 서버가 정상 응답에 null 을 주는 키(계정 last_collected_at,
+    data_freshness.reflected_at)와 광고 응답의 data_freshness 는 여기에 넣지 않는다."""
+    return Stop(f"저장한 {arg} 응답의 {key} 값이 올바르지 않습니다. 응답을 고치지 말고 다시 저장해 주세요.")
+
+
+def is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def require_int(obj, key, arg):
+    """0 이상의 정수(bool·실수·문자열·null 은 아님)."""
+    if not (is_int(obj[key]) and obj[key] >= 0):
+        raise bad_value(arg, key)
 
 
 def require(obj, keys, arg, prefix=""):
@@ -138,6 +162,8 @@ def read_file(path, arg):
     if text.lstrip().startswith("{"):
         try:
             return "json", unwrap(json.loads(text))
+        except ErrorResponse:
+            raise Stop(f"저장한 {arg} 응답은 툴의 오류 응답입니다. 변환하지 않습니다. 툴 오류 내용을 먼저 확인해 주세요.")
         except json.JSONDecodeError as e:
             raise Stop(f"{arg} 파일의 JSON 을 읽지 못했습니다({path}: {e.msg}).")
     return "text", text
@@ -206,9 +232,10 @@ def read_bi(path, arg):
         raise Stop(f"{arg}: BI 리포트 응답이 아닙니다(columns·rows 가 없습니다).")
     require(obj, ("total_rows", "period"), arg)
     require(obj["period"], ("from", "to"), arg, "period.")
+    require_int(obj, "total_rows", arg)
     p = obj["period"]
     total = obj["total_rows"]
-    if not obj.get("truncated") and is_num(total) and total != len(obj["rows"]):
+    if not obj.get("truncated") and total != len(obj["rows"]):
         # 서버는 잘랐다고 하지 않았는데 행 수가 다르다 → 저장하면서 행이 빠졌다(v1.6.2 1.1 행 수 대조)
         raise Stop(f"저장한 {arg} 응답이 잘렸습니다(행 {len(obj['rows'])}개, total_rows {total}). "
                    "응답을 줄이지 말고 다시 저장해 주세요.")
@@ -228,11 +255,21 @@ def read_fixed(path, arg, want):
             raise Stop(f"{SHAPE_MISMATCH}: {arg} 에는 고정 리포트 툴 응답을 주세요(BI 리포트 응답이 왔습니다).")
         raise Stop(FIXED_TEXT)
     kind = shape(obj)
+    # 고정 광고 리포트로 보이는 표식(group_by·total_groups·next_offset·summary·rows 중 하나)이 있고 다른 툴 모양이 아니면
+    # 키만 빠진 것으로 보고 키 없음으로 멈춘다(QA-R3-2). 다른 툴 응답 판정은 그대로.
+    if want == "adreport" and kind is None and isinstance(obj, dict) and \
+            any(k in obj for k in ("group_by", "total_groups", "next_offset", "summary", "rows")):
+        kind = "adreport"
     if kind != want:
         raise Stop(f"{SHAPE_MISMATCH}: {arg} 에 " +
                    ("BI 리포트 응답이 왔습니다." if kind == "bi" else "다른 툴의 응답이 왔습니다."))
     if want == "adreport":
         require(obj, ("rows", "summary", "total_groups"), arg)
+        if not isinstance(obj["rows"], list):
+            raise bad_value(arg, "rows")
+        if not isinstance(obj["summary"], dict):
+            raise bad_value(arg, "summary")
+        require_int(obj, "total_groups", arg)
     p = obj.get("period") or {}
     obj["_period"] = {"from": p["from"], "to": p["to"]} if p.get("from") and p.get("to") else None
     obj["_arg"] = arg
@@ -262,6 +299,8 @@ def read_overview(path, today_arg):
         # 지금은 서버에 표식이 없을 수 있어 멈추지 않고 알린다(v1.6.2 보정, 리더 msg_3dfe58c4ed92).
         note(f"개요에 개수 표식({', '.join(absent)})이 없어 매체·계정이 빠짐없이 저장됐는지 확인하지 못했습니다.")
     for key, actual in ((OV_CHANNELS_TOTAL, len(obj["ad_channels"])), (OV_ACCOUNTS_TOTAL, n_accounts)):
+        if key in obj:
+            require_int(obj, key, "--overview")
         if key in obj and obj[key] != actual:
             raise Stop(f"저장한 --overview 응답의 개수가 맞지 않습니다({key} {obj[key]}, 실제 {actual}). "
                        "매체·계정을 하나도 빼지 않고 다시 저장해 주세요.")
@@ -735,12 +774,19 @@ def convert(opts):
     if path == "bi":
         for a in ("--pnl", "--margin"):
             if a in resp and resp[a]["form"] == "json":
-                # v1.6.2 1.1: 손익·손익(빠름)은 data_freshness 키가 있어야 한다(값은 null 가능, 객체면 status·pending_months)
+                # v1.6.2 1.1 + dev 6회차: 손익·손익(빠름)은 data_freshness 가 객체여야 한다(null 포함 아니면 멈춤,
+                # QA-R3-1). 객체 안 status 는 문자열, pending_months 는 배열(빈 배열 정상). reflected_at 은 보지 않는다
+                # (not_ready 면 null 이 정상). 광고 응답의 data_freshness 는 보지 않는다(늘 null).
                 if "data_freshness" not in resp[a]["keys"]:
                     raise missing_key(a, "data_freshness")
                 fr = resp[a]["raw_freshness"]
-                if isinstance(fr, dict):
-                    require(fr, ("status", "pending_months"), a, "data_freshness.")
+                if not isinstance(fr, dict):
+                    raise bad_value(a, "data_freshness")
+                require(fr, ("status", "pending_months"), a, "data_freshness.")
+                if not isinstance(fr["status"], str):
+                    raise bad_value(a, "data_freshness.status")
+                if not isinstance(fr["pending_months"], list):
+                    raise bad_value(a, "data_freshness.pending_months")
         for a in ("--pnl", "--margin"):
             if a in resp:
                 check_reflected(resp[a])
