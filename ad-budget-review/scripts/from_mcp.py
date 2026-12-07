@@ -44,6 +44,13 @@ PAYMENT, CM, EXTRA, AD_COST = ("metric(payment_amount)", "metric(contribution_ma
 COGS_PCT, CONV_VALUE, CONVERSIONS = "metric(cogs_coverage_pct)", "metric(conversion_value)", "metric(conversions)"
 CH_ID, CH_CODE, DATE = "ad_channel_id", "ad_channel", "date"
 BI_ARGS = ("--pnl", "--margin", "--ad", "--ad-prev", "--daily")
+# v1.6.3 3절: 스크립트가 읽는 금액·수량 칸은 숫자 또는 null 만(참·거짓·문자열·배열·객체는 멈춤)
+NUM_COLUMNS = {PAYMENT, CM, EXTRA, AD_COST, AD_VAT_COLUMN, COGS_PCT, CONV_VALUE, CONVERSIONS}
+STR_COLUMNS = {CH_ID, CH_CODE}
+# 고정 툴의 금액 필드(v1.6.3 3절): 손익 요약 current·coverage, 광고 리포트 행 metrics
+PS_NUM_FIELDS = ("actual_payment", "contribution_margin", "extra_revenue", "ad_cost", "ad_vat")
+COV_NUM_FIELDS = ("cogs_mapped_lines", "total_lines")
+AR_NUM_FIELDS = ("ad_cost", "conversion_value", "conversions")
 FIXED_ARGS = ("--profit-summary", "--ad-report", "--ad-report-prev", "--ad-report-daily")
 KST = dt.timezone(dt.timedelta(hours=9))
 PLAN_START, PLAN_END = "<!-- ad-budget-plan:start -->", "<!-- ad-budget-plan:end -->"
@@ -148,6 +155,33 @@ def require_int(obj, key, arg):
         raise bad_value(arg, key)
 
 
+YMD = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def is_ymd(v):
+    if not (isinstance(v, str) and YMD.match(v)):
+        return False
+    try:
+        dt.date.fromisoformat(v)
+        return True
+    except ValueError:
+        return False
+
+
+def is_num_or_null(v):
+    return v is None or is_num(v)
+
+
+def is_timestamp(v):
+    if not isinstance(v, str):
+        return False
+    try:
+        kst_date(v)
+        return True
+    except (ValueError, OverflowError):
+        return False
+
+
 def require(obj, keys, arg, prefix=""):
     for k in keys:
         if not isinstance(obj, dict) or k not in obj:
@@ -163,7 +197,7 @@ def read_file(path, arg):
         try:
             return "json", unwrap(json.loads(text))
         except ErrorResponse:
-            raise Stop(f"저장한 {arg} 응답은 툴의 오류 응답입니다. 변환하지 않습니다. 툴 오류 내용을 먼저 확인해 주세요.")
+            raise Stop(f"{arg} 는 오류 응답입니다. 저장하지 말고 툴이 낸 오류를 담당자에게 전하세요.")
         except json.JSONDecodeError as e:
             raise Stop(f"{arg} 파일의 JSON 을 읽지 못했습니다({path}: {e.msg}).")
     return "text", text
@@ -233,6 +267,8 @@ def read_bi(path, arg):
     require(obj, ("total_rows", "period"), arg)
     require(obj["period"], ("from", "to"), arg, "period.")
     require_int(obj, "total_rows", arg)
+    check_period(obj["period"], arg)
+    check_bi_rows(obj, arg)
     p = obj["period"]
     total = obj["total_rows"]
     if not obj.get("truncated") and total != len(obj["rows"]):
@@ -246,6 +282,57 @@ def read_bi(path, arg):
             "reflected_header": None, "coverage": obj.get("coverage"),
             "data_freshness": obj.get("data_freshness"), "formula_errors": obj.get("formula_errors") or {},
             "redacted_columns": obj.get("redacted_columns") or []}
+
+
+def check_period(p, arg, need=True):
+    """v1.6.3: period.from·to 는 YYYY-MM-DD 문자열(아니면 "기간이 다릅니다"가 아니라 값 모양 문장)."""
+    if not isinstance(p, dict):
+        raise bad_value(arg, "period")
+    for k in ("from", "to"):
+        if (need or p.get(k) is not None) and not is_ymd(p.get(k)):
+            raise bad_value(arg, f"period.{k}")
+
+
+def check_bi_rows(obj, arg):
+    """v1.6.3: 행마다 칸 수 = columns, 읽는 금액·수량 칸은 숫자 또는 null, id·이름은 문자열, date 는 YYYY-MM-DD."""
+    cols = obj["columns"]
+    if not all(isinstance(c, str) for c in cols):
+        raise bad_value(arg, "columns")
+    checks = [(i, c) for i, c in enumerate(cols) if c in NUM_COLUMNS or c in STR_COLUMNS or c == DATE]
+    for n, r in enumerate(obj["rows"]):
+        if not isinstance(r, list) or len(r) != len(cols):
+            raise bad_value(arg, f"rows[{n}]")
+        for i, c in checks:
+            v = r[i]
+            good = is_num_or_null(v) if c in NUM_COLUMNS else is_ymd(v) if c == DATE else isinstance(v, str)
+            if not good:
+                raise bad_value(arg, f"rows[{n}] 의 {c}")
+
+
+def check_fixed_values(obj, arg, want):
+    """v1.6.3: 고정 툴 금액 필드는 숫자 또는 null."""
+    if want == "profit":
+        cur = obj["current"]
+        for k in PS_NUM_FIELDS:
+            if not is_num_or_null(cur.get(k)):
+                raise bad_value(arg, f"current.{k}")
+        cov = obj.get("coverage")
+        if isinstance(cov, dict):
+            for k in COV_NUM_FIELDS:
+                if not is_num_or_null(cov.get(k)):
+                    raise bad_value(arg, f"coverage.{k}")
+        return
+    for n, r in enumerate(obj["rows"]):
+        if not isinstance(r, dict):
+            raise bad_value(arg, f"rows[{n}]")
+        m = r.get("metrics")
+        if m is None:
+            continue
+        if not isinstance(m, dict):
+            raise bad_value(arg, f"rows[{n}].metrics")
+        for k in AR_NUM_FIELDS:
+            if not is_num_or_null(m.get(k)):
+                raise bad_value(arg, f"rows[{n}].metrics.{k}")
 
 
 def read_fixed(path, arg, want):
@@ -270,6 +357,9 @@ def read_fixed(path, arg, want):
         if not isinstance(obj["summary"], dict):
             raise bad_value(arg, "summary")
         require_int(obj, "total_groups", arg)
+    check_fixed_values(obj, arg, want)
+    if obj.get("period") is not None:
+        check_period(obj["period"], arg, need=False)
     p = obj.get("period") or {}
     obj["_period"] = {"from": p["from"], "to": p["to"]} if p.get("from") and p.get("to") else None
     obj["_arg"] = arg
@@ -278,7 +368,10 @@ def read_fixed(path, arg, want):
 
 def read_overview(path, today_arg):
     form, obj = read_file(path, "--overview")
-    if form != "json" or shape(obj) != "overview":
+    if form != "json":
+        raise Stop("--overview 파일이 JSON 이 아닙니다. 툴이 오류를 냈다면 저장하지 말고 그 오류를 전하세요. "
+                   "아니면 응답의 JSON 을 그대로 다시 저장해 주세요.")
+    if shape(obj) != "overview":
         raise Stop("overview 응답 데이터(JSON)를 받지 못했습니다. cigro_workspace_overview 결과를 그대로 저장해 주세요.")
     if not today_arg:
         require(obj, ("today_kst",), "--overview")
@@ -286,10 +379,19 @@ def read_overview(path, today_arg):
     for i, c in enumerate(obj["ad_channels"]):
         where = f"ad_channels[{i}]."
         require(c, ("channel_id", "channel", "accounts"), "--overview", where)
+        for k in ("channel_id", "channel"):
+            if not isinstance(c[k], str):
+                raise bad_value("--overview", where + k)
         if not isinstance(c["accounts"], list):
-            raise missing_key("--overview", where + "accounts(목록)")
+            raise bad_value("--overview", where + "accounts")
         for j, a in enumerate(c["accounts"]):
-            require(a, ("status", "last_collected_at"), "--overview", f"{where}accounts[{j}].")
+            aw = f"{where}accounts[{j}]."
+            require(a, ("status", "last_collected_at"), "--overview", aw)
+            if not isinstance(a["status"], str):
+                raise bad_value("--overview", aw + "status")
+            # null 은 정상(한 번도 수집되지 않은 계정). 그 밖에는 시각으로 읽히는 문자열만
+            if a["last_collected_at"] is not None and not is_timestamp(a["last_collected_at"]):
+                raise bad_value("--overview", aw + "last_collected_at")
         n_accounts += len(c["accounts"])
         cid = c["channel_id"]
         if cid:
@@ -304,6 +406,9 @@ def read_overview(path, today_arg):
         if key in obj and obj[key] != actual:
             raise Stop(f"저장한 --overview 응답의 개수가 맞지 않습니다({key} {obj[key]}, 실제 {actual}). "
                        "매체·계정을 하나도 빼지 않고 다시 저장해 주세요.")
+    # today_kst 가 null 이면 예전 문장("오늘 날짜를 확인하지 못했습니다", 4회차), 값이 있으면 YYYY-MM-DD 여야 한다
+    if not today_arg and obj["today_kst"] is not None and not is_ymd(obj["today_kst"]):
+        raise bad_value("--overview", "today_kst")
     today = today_arg or obj["today_kst"]
     if not today:
         raise Stop("오늘 날짜를 확인하지 못했습니다.")
@@ -870,6 +975,10 @@ def main(argv):
         # 멈출 때는 멈춤 문장 한 줄만 낸다. 그때까지 모인 알림(반영 미확인 등)은 계산이 없으니 전하지 않는다.
         remove_stale_out(argv)
         print(f"변환 중단: {e}", file=sys.stderr)
+        return 1
+    except Exception as e:  # v1.6.3 2절 (나): 어떤 입력에도 파이썬 추적 출력으로 끝나지 않는다
+        remove_stale_out(argv)
+        print(f"변환 중단: 저장한 응답을 읽지 못했습니다({type(e).__name__}).", file=sys.stderr)
         return 1
     text = json.dumps(out, ensure_ascii=False, indent=1) + "\n"
     if opts.get("--out"):
