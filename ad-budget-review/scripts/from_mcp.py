@@ -48,6 +48,11 @@ FIXED_ARGS = ("--profit-summary", "--ad-report", "--ad-report-prev", "--ad-repor
 KST = dt.timezone(dt.timedelta(hours=9))
 PLAN_START, PLAN_END = "<!-- ad-budget-plan:start -->", "<!-- ad-budget-plan:end -->"
 SHAPE_MISMATCH = "인자와 응답 모양이 맞지 않습니다"
+# 개요의 개수 표식(v1.6.2 1.3, MCP 팀 확정 2026-12-07). 있으면 실제 개수와 견주고 다르면 멈춘다.
+# 없으면 지금은 알림 한 줄만 내고 계속한다(서버 반영 전, v1.6.2 보정).
+# 이름이 바뀌면 이 두 줄만 고친다.
+OV_CHANNELS_TOTAL = "ad_channels_total"   # ad_channels 배열 길이
+OV_ACCOUNTS_TOTAL = "ad_accounts_total"   # 모든 매체 accounts 길이의 합(연결 상태와 상관없이)
 FIXED_TEXT = "고정 리포트 툴의 응답 데이터(JSON)를 받지 못해 광고 부가세와 원가 매핑률을 읽을 수 없습니다."
 
 
@@ -112,6 +117,17 @@ def unwrap(obj):
         else:
             break
     return obj
+
+
+def missing_key(arg, key):
+    """v1.6.2 1.1: 서버가 늘 주는 키가 저장 파일에 없으면 줄여 저장한 것으로 보고 멈춘다."""
+    return Stop(f"저장한 {arg} 응답에 {key}가 없습니다. 응답을 줄이지 말고 다시 저장해 주세요.")
+
+
+def require(obj, keys, arg, prefix=""):
+    for k in keys:
+        if not isinstance(obj, dict) or k not in obj:
+            raise missing_key(arg, prefix + k)
 
 
 def read_file(path, arg):
@@ -188,10 +204,17 @@ def read_bi(path, arg):
         raise Stop(f"{SHAPE_MISMATCH}: {arg} 에는 cigro_bi_report 응답을 주세요(고정 리포트 툴 응답이 왔습니다).")
     if kind != "bi":
         raise Stop(f"{arg}: BI 리포트 응답이 아닙니다(columns·rows 가 없습니다).")
-    p = obj.get("period") or {}
-    total = obj.get("total_rows")
+    require(obj, ("total_rows", "period"), arg)
+    require(obj["period"], ("from", "to"), arg, "period.")
+    p = obj["period"]
+    total = obj["total_rows"]
+    if not obj.get("truncated") and is_num(total) and total != len(obj["rows"]):
+        # 서버는 잘랐다고 하지 않았는데 행 수가 다르다 → 저장하면서 행이 빠졌다(v1.6.2 1.1 행 수 대조)
+        raise Stop(f"저장한 {arg} 응답이 잘렸습니다(행 {len(obj['rows'])}개, total_rows {total}). "
+                   "응답을 줄이지 말고 다시 저장해 주세요.")
     return {"form": "json", "arg": arg, "columns": [str(c) for c in obj["columns"]], "rows": obj["rows"],
             "period": {"from": p["from"], "to": p["to"]} if p.get("from") and p.get("to") else None,
+            "keys": set(obj), "raw_freshness": obj.get("data_freshness"),
             "truncated": bool(obj.get("truncated")) or (is_num(total) and total > len(obj["rows"])),
             "reflected_header": None, "coverage": obj.get("coverage"),
             "data_freshness": obj.get("data_freshness"), "formula_errors": obj.get("formula_errors") or {},
@@ -208,6 +231,8 @@ def read_fixed(path, arg, want):
     if kind != want:
         raise Stop(f"{SHAPE_MISMATCH}: {arg} 에 " +
                    ("BI 리포트 응답이 왔습니다." if kind == "bi" else "다른 툴의 응답이 왔습니다."))
+    if want == "adreport":
+        require(obj, ("rows", "summary", "total_groups"), arg)
     p = obj.get("period") or {}
     obj["_period"] = {"from": p["from"], "to": p["to"]} if p.get("from") and p.get("to") else None
     obj["_arg"] = arg
@@ -218,12 +243,29 @@ def read_overview(path, today_arg):
     form, obj = read_file(path, "--overview")
     if form != "json" or shape(obj) != "overview":
         raise Stop("overview 응답 데이터(JSON)를 받지 못했습니다. cigro_workspace_overview 결과를 그대로 저장해 주세요.")
-    chans = {}
-    for c in obj["ad_channels"]:
-        cid = c.get("channel_id")
+    if not today_arg:
+        require(obj, ("today_kst",), "--overview")
+    chans, n_accounts = {}, 0
+    for i, c in enumerate(obj["ad_channels"]):
+        where = f"ad_channels[{i}]."
+        require(c, ("channel_id", "channel", "accounts"), "--overview", where)
+        if not isinstance(c["accounts"], list):
+            raise missing_key("--overview", where + "accounts(목록)")
+        for j, a in enumerate(c["accounts"]):
+            require(a, ("status", "last_collected_at"), "--overview", f"{where}accounts[{j}].")
+        n_accounts += len(c["accounts"])
+        cid = c["channel_id"]
         if cid:
-            chans[str(cid)] = {"name": str(c.get("channel") or cid), "accounts": c.get("accounts") or []}
-    today = today_arg or obj.get("today_kst")
+            chans[str(cid)] = {"name": str(c["channel"] or cid), "accounts": c["accounts"]}
+    absent = [k for k in (OV_CHANNELS_TOTAL, OV_ACCOUNTS_TOTAL) if k not in obj]
+    if absent:
+        # 지금은 서버에 표식이 없을 수 있어 멈추지 않고 알린다(v1.6.2 보정, 리더 msg_3dfe58c4ed92).
+        note(f"개요에 개수 표식({', '.join(absent)})이 없어 매체·계정이 빠짐없이 저장됐는지 확인하지 못했습니다.")
+    for key, actual in ((OV_CHANNELS_TOTAL, len(obj["ad_channels"])), (OV_ACCOUNTS_TOTAL, n_accounts)):
+        if key in obj and obj[key] != actual:
+            raise Stop(f"저장한 --overview 응답의 개수가 맞지 않습니다({key} {obj[key]}, 실제 {actual}). "
+                       "매체·계정을 하나도 빼지 않고 다시 저장해 주세요.")
+    today = today_arg or obj["today_kst"]
     if not today:
         raise Stop("오늘 날짜를 확인하지 못했습니다.")
     return {"channels": chans, "today": day(today, "오늘 날짜")}
@@ -689,6 +731,14 @@ def convert(opts):
     # 3) 반영 상태(손익 BI 응답) → 규칙 11(결제금액) → 나머지
     src = {"source": path, "ad_total": None}
     if path == "bi":
+        for a in ("--pnl", "--margin"):
+            if a in resp and resp[a]["form"] == "json":
+                # v1.6.2 1.1: 손익·손익(빠름)은 data_freshness 키가 있어야 한다(값은 null 가능, 객체면 status·pending_months)
+                if "data_freshness" not in resp[a]["keys"]:
+                    raise missing_key(a, "data_freshness")
+                fr = resp[a]["raw_freshness"]
+                if isinstance(fr, dict):
+                    require(fr, ("status", "pending_months"), a, "data_freshness.")
         for a in ("--pnl", "--margin"):
             if a in resp:
                 check_reflected(resp[a])
