@@ -12,7 +12,7 @@
 | 기타수익 | 1번 `metric(extra_revenue)` | `cigro_profit_summary` → `current.extra_revenue` |
 | 원가 매핑률 | 2번 손익 일별(빠름) `metric(cogs_coverage_pct)` ÷ 100 | `cigro_profit_summary` → `coverage.cogs_mapped_lines ÷ coverage.total_lines` |
 | 공헌이익 | 1번 `metric(contribution_margin)` | `cigro_profit_summary` → `current.contribution_margin` |
-| 손익 광고비, 그중 매입세액으로 공제되는 광고 부가세 | 1번 `metric(ad_cost)`, `formula(ad_input_vat)` | `cigro_profit_summary` → `current.ad_cost`, `current.ad_vat` |
+| 손익 광고비, 그중 매입세액으로 공제되는 광고 부가세 | 1번 `metric(ad_cost)`, `metric(ad_input_vat)` | `cigro_profit_summary` → `current.ad_cost`, `current.ad_vat` |
 | 매체별 광고비(세전)·전환매출·전환수 | 3번 광고 일별(매체별) `metric(ad_cost)`, `metric(conversion_value)`, `metric(conversions)`. 매체는 `ad_channel_id` | `cigro_ad_report` `group_by: channel` → `rows[].metrics`. 매체는 `rows[].key` |
 | 광고비 합계(세전) | 3번 매체별 광고비의 합 | `cigro_ad_report` → `summary.current.ad_cost` |
 | 지난 기간 매체별 값 | 4번(같은 입력, 바로 앞 같은 길이 기간) | 지난 기간으로 `group_by: channel`을 한 번 더 호출 |

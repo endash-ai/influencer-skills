@@ -27,13 +27,12 @@ C(결산)에서 이어져 왔으면 결산 때 받은 지난달 광고(매체별
 
 | # | 저장할 파일 | 데이터셋 | 입력 |
 |---|---|---|---|
-| 1 | `pnl.json` | 손익 일별 | `columns: ["metric(payment_amount)", "metric(contribution_margin)", "metric(extra_revenue)", "metric(ad_cost)", "formula(ad_input_vat)"]`, `formulas: {"ad_input_vat": "sum({ad_input_vat})"}`, `limit: 1` |
+| 1 | `pnl.json` | 손익 일별 | `columns: ["metric(payment_amount)", "metric(contribution_margin)", "metric(extra_revenue)", "metric(ad_cost)", "metric(ad_input_vat)"]`, `limit: 1` |
 | 2 | `margin.json` | 손익 일별(빠름) | `columns: ["metric(payment_amount)", "metric(contribution_margin)", "metric(cogs_coverage_pct)"]`, `limit: 1` |
 | 3 | `ad.json` | 광고 일별 | `columns: ["ad_channel_id", "ad_channel", "metric(ad_cost)", "metric(conversion_value)", "metric(conversions)"]`, `group_by: ["ad_channel_id", "ad_channel"]`, `sort: [{"property": "metric(ad_cost)", "direction": "desc"}]`, `limit: 50` |
 | 4 | `ad-prev.json` | 광고 일별 | 3과 같고 기간만 바로 앞 같은 길이 기간. 매체별 ROAS 추세용 |
 | 5 | `daily.json` | 광고 일별 | `columns: ["date", "ad_channel_id", "ad_channel", "metric(ad_cost)", "metric(conversion_value)"]`, `group_by: ["date", "ad_channel_id", "ad_channel"]`, `filters: [{"property": "ad_channel_id", "op": "in", "values": [상위 매체 id]}]`, 기간 끝에서 거꾸로 84일, `limit: 400` |
 
-- 1번의 광고 매입 VAT 칸(`formula(ad_input_vat)`과 `formulas`)은 정식 지표가 생기면 이 한 줄만 바뀐다.
 - 5번의 상위 매체는 3번 결과에서 광고비 상위(합쳐서 광고비의 80%까지, 최대 4개)의 `ad_channel_id`다. 포화 판정용이고 나머지 매체는 "모름"이다. 담당자가 빨리 달라고 하거나 호출이 8번에 가까우면 4·5번은 건너뛴다(포화 "모름", 늘림 폭 +20% 제한은 같다).
 - **일별(5번, 고정 툴 4번)은 부르면 저장해 `--daily`(`--ad-report-daily`)로 넘긴다. 넘기지 않을 거면 부르지 않는다.** 일별 때문에 스크립트가 멈추면(행 수가 `total_rows`와 다름, 키 없음) 일별을 빼고 한 번 더 돌리고, 답에 `일별 자료를 온전히 저장하지 못해 포화는 판단하지 않았습니다.`를 적는다. 일별 하나 때문에 계획 전체를 멈추지 않는다.
 - 브랜드별로 짤 때는 1~5번에 같은 브랜드 필터를 건다.

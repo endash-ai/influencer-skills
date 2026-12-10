@@ -32,8 +32,8 @@ import re
 import sys
 from decimal import ROUND_HALF_UP, Decimal
 
-# 광고 매입 VAT 칸. 정식 지표 이름이 오면 이 한 줄만 바꾼다(설계 ADB-007 v1.3 2.6).
-AD_VAT_COLUMN = "formula(ad_input_vat)"
+# 광고 매입 VAT 칸(설계 ADB-007 v1.7 4절: 손익 일별의 정식 지표). 옛 수식 칸 이름은 받지 않는다.
+AD_VAT_COLUMN = "metric(ad_input_vat)"
 # 수집 중단: connected 계정 중 하나라도 마지막 수집일(KST)이 기간 끝보다 이르면 미수집(여유 없음, 재훈님 결정
 # 2026-12-07, 설계 v1.5 1절). 마지막 수집일이 기간 끝과 같은 날이면 정상으로 본다(True). False 로 바꾸면
 # 기간 끝 다음 날 이후에 수집된 매체만 정상이다.
@@ -252,7 +252,7 @@ def parse_bi_text(text, arg):
     return {"form": "text", "arg": arg, "columns": columns, "rows": rows,
             "period": {"from": p.group(1), "to": p.group(2)} if p else None,
             "truncated": shown < total, "reflected_header": "최근 반영" in first,
-            "coverage": None, "data_freshness": None, "formula_errors": {}, "redacted_columns": []}
+            "coverage": None, "data_freshness": None, "redacted_columns": []}
 
 
 def read_bi(path, arg):
@@ -280,8 +280,7 @@ def read_bi(path, arg):
             "keys": set(obj), "raw_freshness": obj.get("data_freshness"),
             "truncated": bool(obj.get("truncated")) or (is_num(total) and total > len(obj["rows"])),
             "reflected_header": None, "coverage": obj.get("coverage"),
-            "data_freshness": obj.get("data_freshness"), "formula_errors": obj.get("formula_errors") or {},
-            "redacted_columns": obj.get("redacted_columns") or []}
+            "data_freshness": obj.get("data_freshness"), "redacted_columns": obj.get("redacted_columns") or []}
 
 
 def check_period(p, arg, need=True):
@@ -491,8 +490,7 @@ def bi_totals(pnl, margin):
     perm = "손익(원가) 권한을 확인하세요."
     row = one_row(pnl)
     idx = {c: col(pnl, c, perm) for c in (PAYMENT, CM, EXTRA, AD_COST)}
-    vat_name = AD_VAT_COLUMN[AD_VAT_COLUMN.find("(") + 1:-1]
-    if vat_name in pnl["formula_errors"] or AD_VAT_COLUMN in pnl["redacted_columns"]:
+    if AD_VAT_COLUMN in pnl["redacted_columns"]:
         raise Stop(f"광고 매입 VAT 칸({AD_VAT_COLUMN})을 받지 못했습니다. 광고 부가세를 0으로 두고 계산하지 않습니다.")
     vat_i = col(pnl, AD_VAT_COLUMN, "광고 부가세를 0으로 두고 계산하지 않습니다.")
     for c, i in idx.items():
