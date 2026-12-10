@@ -20,6 +20,7 @@ source(bi|fixed)도 계산에 쓰지 않고 계획 파일로 넘기기만 한다
 from __future__ import annotations
 
 import json
+import os
 import sys
 
 DEFAULTS = {
@@ -589,6 +590,30 @@ def plan_document(res, data, month):
     return "\n".join(lines)
 
 
+def normalize_context(ctx):
+    """context(담당자가 알려 준 사정)는 {"이름": "사정"} 객체다(ADB-007 QA-R6-1).
+    plan.md 대로 적다 보면 "메타: 진정 앰플 위주" 같은 글이나 그런 글의 목록으로 오기도 한다. 그때는 첫 ": " 앞을 이름,
+    뒤를 사정으로 읽어 객체로 바꾼다(": " 가 없으면 이름 "메모"). 같은 이름이 또 오면 " / " 로 잇는다.
+    그 밖의 모양(숫자·참거짓, 글이 아닌 것이 섞인 목록)은 ValueError."""
+    if ctx is None:
+        return {}
+    if isinstance(ctx, dict):
+        return ctx
+    items = [ctx] if isinstance(ctx, str) else ctx if isinstance(ctx, list) else None
+    if items is None or not all(isinstance(x, str) for x in items):
+        raise ValueError('context 는 {"매체 이름": "사정"} 모양이어야 합니다(예: {"메타": "진정 앰플 위주(검색어 진정 앰플)"}).')
+    out = {}
+    for x in items:
+        for line in x.splitlines():
+            line = line.strip().lstrip("-•* ").strip()
+            if not line:
+                continue
+            k, sep, v = line.partition(": ")
+            k, v = (k.strip(), v.strip()) if sep and k.strip() else ("메모", line)
+            out[k] = f"{out[k]} / {v}" if k in out else v
+    return out
+
+
 def _opt(argv, name):
     if name in argv:
         i = argv.index(name)
@@ -611,17 +636,40 @@ def main(argv):
     if len(paths) != 1:
         print(__doc__, file=sys.stderr)
         return 2
-    with open(paths[0], encoding="utf-8") as f:
-        data = json.load(f)
+    # 입력 검사와 계산을 모두 끝낸 뒤에만 계획 파일을 쓴다. 실패하면 같은 이름의 예전 계획 파일은 그대로 둔다(QA-R6-1).
     try:
+        with open(paths[0], encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("입력은 JSON 객체여야 합니다.")
+        data["context"] = normalize_context(data.get("context"))
         res = compute(data)
-    except ValueError as e:
+        doc = plan_document(res, data, month) if plan_out else None
+        text = json.dumps(res, ensure_ascii=False, indent=2) if "--json" in argv else to_markdown(res)
+    except ValueError as e:  # json.JSONDecodeError 도 여기로 온다
         print(f"입력 오류: {e}", file=sys.stderr)
         return 1
-    print(json.dumps(res, ensure_ascii=False, indent=2) if "--json" in argv else to_markdown(res))
+    except OSError as e:
+        print(f"입력 오류: 입력 파일을 열지 못했습니다({paths[0]}: {e.strerror}).", file=sys.stderr)
+        return 1
+    except Exception as e:  # 어떤 입력에도 파이썬 추적 출력으로 끝나지 않는다
+        print(f"입력 오류: 입력을 읽지 못했습니다({type(e).__name__}).", file=sys.stderr)
+        return 1
     if plan_out:
-        with open(plan_out, "w", encoding="utf-8") as f:
-            f.write(plan_document(res, data, month))
+        tmp = plan_out + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(doc)
+            os.replace(tmp, plan_out)
+        except OSError as e:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            print(f"계획 파일을 쓰지 못했습니다({plan_out}: {e.strerror or type(e).__name__}).", file=sys.stderr)
+            return 1
+    print(text)
+    if plan_out:
         print(f"\n계획 파일 저장: {plan_out}")
     return 0
 
