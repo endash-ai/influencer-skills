@@ -257,11 +257,12 @@ def track(plan, actual):
         budgeted_missing = [r for r in missing if not r.get("planned_uncollected")]
         planned_missing = [r for r in missing if r.get("planned_uncollected")]
         # 계획 때도 미수집이던 매체는 매체마다 줄을 만들지 않고 이유별로 묶어 한 줄로 알린다(QA-E3-4).
+        # 이유를 앞에 둔다(ADB-007 v1.7 7.4): "… 않았습니다. {이유 1}: A, B. {이유 2}: C."
         by_reason = {}
         for r in planned_missing:
             by_reason.setdefault(r["uncollected_reason"], []).append(r["name"])
-        planned_line = ([f"계획 때도 미수집이던 {len(planned_missing)}개 매체가 이번에도 수집되지 않아 판단하지 않았습니다: "
-                         + " · ".join(f"{', '.join(ns)}({why})" for why, ns in by_reason.items()) + "."]
+        planned_line = ([f"계획 때도 미수집이던 {len(planned_missing)}개 매체가 이번에도 수집되지 않아 판단하지 않았습니다. "
+                         + " ".join(f"{why}: {', '.join(ns)}." for why, ns in by_reason.items())]
                         if planned_missing else [])
         summary["warnings"] = [
             f"{r['name']} 실적이 수집되지 않았습니다({r['uncollected_reason']}). 이 매체는 판단하지 않았고 합계에서 뺐습니다. "
