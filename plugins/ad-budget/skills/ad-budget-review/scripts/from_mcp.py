@@ -681,8 +681,18 @@ def bi_daily(t):
 
 # ---------- 고정 툴 응답에서 값 꺼내기 ----------
 
+def fixed_period(ps):
+    p = ps.get("_period")
+    return f"{p['from']} ~ {p['to']}" if p else "기간 모름"
+
+
 def fixed_totals(ps):
     cur, cov = ps["current"], ps.get("coverage") or {}
+    # v1.7.1 1절: 손익 요약 금액이 null 이면 BI(v1.7 2절)와 같은 꼴로 "비어 왔습니다"(권한 탓이 아니다).
+    # 키가 없거나 숫자가 아닌 그 밖의 값은 예전 문장 그대로.
+    for k in ("contribution_margin", "extra_revenue", "ad_cost", "ad_vat"):
+        if k in cur and cur[k] is None:
+            raise Stop(f"손익 요약의 {k} 값이 비어 왔습니다({fixed_period(ps)}). {NO_PLAN_RETRY}")
     for k in ("contribution_margin", "extra_revenue", "ad_cost"):
         if not is_num(cur.get(k)):
             raise Stop(f"손익 요약의 {k}을 받지 못했습니다. 손익(원가) 권한을 확인하세요.")
@@ -703,6 +713,8 @@ def fixed_channel_rows(ar, ov):
     n, got = ar["total_groups"], len(ar["rows"])
     if n > got:  # v1.7 1.2 의 2번 꼴
         raise short_stop(ar["_arg"], got, n)
+    if got > n:  # v1.7.1 3절: 행이 전체보다 많다
+        raise bad_value(ar["_arg"], "total_groups")
     if ar.get("next_offset") is not None:  # 행이 다 있는데 다음 쪽이 있다고 한다(1.2 의 3번 꼴)
         raise bad_value(ar["_arg"], "next_offset")
     by_name = {}
@@ -779,6 +791,10 @@ def other_accounts(cid, ov):
 def note_collection(name, status, last, has_row):
     if status == "stopped" and has_row:
         note(f"{name}: {stop_reason(last)}. 행은 그대로 두었지만 값이 일부만 수집됐을 수 있습니다.")
+    # v1.7.1 2절: 연결된 계정이 하나도 없는데(accounts: [] 이거나 모두 연결 중 아님) 행이 있으면 행은 두고 알린다.
+    if status == "none" and has_row:
+        note(f"{name}: 지금 연결된 계정이 없습니다. 이 기간 광고비는 그대로 두었지만, "
+             "계정을 다시 연결하기 전까지 새 실적은 수집되지 않습니다.")
 
 
 def zero_conv(name, row):
@@ -1048,8 +1064,15 @@ def convert(opts):
                 note("결제금액이 비어 와서 매출 대비 판단은 하지 않았습니다.")
                 pay_null = True
             pay = payment_of(raw)
-    else:
-        pay = payment_of(resp["--profit-summary"]["current"].get("actual_payment")) if "--profit-summary" in resp else None
+    elif "--profit-summary" in resp:
+        ps = resp["--profit-summary"]
+        raw = ps["current"].get("actual_payment")
+        if "actual_payment" in ps["current"] and raw is None:  # v1.7.1 1절: BI(v1.7 2절)와 같은 동작·문장
+            if mode == "plan":
+                raise Stop(f"결제금액이 비어 왔습니다({fixed_period(ps)}). {NO_PLAN_RETRY}")
+            note("결제금액이 비어 와서 매출 대비 판단은 하지 않았습니다.")
+            pay_null = True
+        pay = payment_of(raw)
     has_payment_source = "--pnl" in resp or "--profit-summary" in resp
     if has_payment_source and pay is None and not pay_null:
         if mode == "plan":
