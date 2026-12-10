@@ -136,6 +136,9 @@ def _loss_protected(r, cfg):
     return bool(r["accept_loss"] and r["margin_ratio"] is not None and r["margin_ratio"] < cfg["decrease_ratio"])
 
 
+PRODUCT_MARGIN_NA = "이 기간은 원가가 입력된 판매가 없어 상품별 이익률을 반영하지 못했습니다. 회사 전체 기준으로 계산했습니다."
+
+
 def compute(data):
     cfg = {**DEFAULTS, **(data.get("settings") or {})}
     t = data.get("totals") or {}
@@ -212,6 +215,11 @@ def compute(data):
     elif mapping is not None and mapping < cfg["warn_cogs_mapping"]:
         summary["warnings"].append(
             f"원가 매핑률 {mapping * 100:.1f}%: 원가가 빠진 만큼 이익률이 부풀어 손익분기 ROAS가 실제보다 낮게, 판정이 후하게 나옵니다.")
+    # 설계 v1.7 3절 4번(ADB-007 QA-R7-1): 원가 매핑률 0 = 원가가 입력된 판매가 없는 기간. 상품별 이익률은 반영되지 않는다
+    # (위에서 m_pre 를 0 으로 두므로 products_margin_rate 를 넣었어도 쓰이지 않는다). 정해진 문장을 스크립트가 내서
+    # 모델이 문장을 지어내지 않게 한다. 스킬은 이 경고를 고치지 않고 전한다.
+    if mapping == 0:
+        summary["warnings"].append(PRODUCT_MARGIN_NA)
     if m_pre <= 0 and summary["breakeven_blended_roas"] is not None:
         summary["warnings"].append("광고 전 공헌이익이 0 이하입니다. 광고 효율 이전에 원가·수수료 구조부터 점검해야 하며, 손익분기 ROAS를 낼 수 없습니다.")
     elif m_pre >= cfg["max_margin_rate"]:
