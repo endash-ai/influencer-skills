@@ -4,19 +4,23 @@
 
 ## 1. 쓰는 숫자와 출처
 
-| 값 | 출처 (cigro MCP) |
-|---|---|
-| 결제금액 | `cigro_profit_summary` → `current.actual_payment` |
-| 기타수익 | `cigro_profit_summary` → `current.extra_revenue` |
-| 원가 매핑률 | `cigro_profit_summary` → `coverage.cogs_mapped_lines ÷ coverage.total_lines` |
-| 공헌이익 | `cigro_profit_summary` → `current.contribution_margin` |
-| 손익 광고비, 그중 매입세액으로 공제되는 광고 부가세 | `cigro_profit_summary` → `current.ad_cost`, `current.ad_vat` |
-| 매체별 광고비(세전)·전환매출·전환수 | `cigro_ad_report` `group_by: channel` → `rows[].metrics` |
-| 광고비 합계(세전) | `cigro_ad_report` → `summary.current.ad_cost` |
-| 지난 기간 매체별 값 | 같은 호출에 `compare: previous_period` → 매체별로 한 번 더 받거나, 지난 기간으로 한 번 더 호출 |
-| 매체별 일별 광고비·전환매출 | `cigro_ad_report` `group_by: date`, `channels: [매체]`, 최근 84일 |
+응답은 `scripts/from_mcp.py`가 읽어 `budget.py` 입력으로 바꾼다. 아래는 그 스크립트가 어느 값을 읽는지다. 코드 실행을 못 쓰는 환경에서 직접 계산할 때도 같은 값을 쓴다. BI 경로의 데이터셋·입력은 `plan.md` 2절 표의 번호다.
 
-`cigro_ad_report`의 `rows`에는 지난 기간 값이 행마다 붙지 않는다. 매체별 지난 기간 ROAS가 필요하면 지난 기간으로 `group_by: channel`을 한 번 더 부른다.
+| 값 | BI 경로 (`cigro_bi_report`) | 고정 툴 경로 |
+|---|---|---|
+| 결제금액 | 1번 손익 일별 `metric(payment_amount)` | `cigro_profit_summary` → `current.actual_payment` |
+| 기타수익 | 1번 `metric(extra_revenue)` | `cigro_profit_summary` → `current.extra_revenue` |
+| 원가 매핑률 | 2번 손익 일별(빠름) `metric(cogs_coverage_pct)` ÷ 100 | `cigro_profit_summary` → `coverage.cogs_mapped_lines ÷ coverage.total_lines` |
+| 공헌이익 | 1번 `metric(contribution_margin)` | `cigro_profit_summary` → `current.contribution_margin` |
+| 손익 광고비, 그중 매입세액으로 공제되는 광고 부가세 | 1번 `metric(ad_cost)`, `metric(ad_input_vat)` | `cigro_profit_summary` → `current.ad_cost`, `current.ad_vat` |
+| 매체별 광고비(세전)·전환매출·전환수 | 3번 광고 일별(매체별) `metric(ad_cost)`, `metric(conversion_value)`, `metric(conversions)`. 매체는 `ad_channel_id` | `cigro_ad_report` `group_by: channel` → `rows[].metrics`. 매체는 `rows[].key` |
+| 광고비 합계(세전) | 3번 매체별 광고비의 합 | `cigro_ad_report` → `summary.current.ad_cost` |
+| 지난 기간 매체별 값 | 4번(같은 입력, 바로 앞 같은 길이 기간) | 지난 기간으로 `group_by: channel`을 한 번 더 호출 |
+| 매체별 일별 광고비·전환매출 | 5번 광고 일별(날짜·매체별), 최근 84일 | `cigro_ad_report` `group_by: date`, `channels: [매체]`, 최근 84일 |
+| 매체 이름·수집 상태 | overview `ad_channels[]`의 `channel`, 계정별 마지막 수집일 | 같음 |
+
+- 값은 원 단위로 한 번 반올림한다(합계는 더한 뒤에 반올림). 원가 매핑률은 소수 넷째 자리까지 둔다.
+- `cigro_ad_report`의 `rows`에는 지난 기간 값이 행마다 붙지 않는다. 매체별 지난 기간 ROAS가 필요하면 지난 기간으로 `group_by: channel`을 한 번 더 부른다.
 
 ## 2. 핵심 식
 
@@ -36,7 +40,7 @@
 
 ### 매체가 파는 상품을 알 때
 
-회사 평균 m 대신 그 매체 상품의 이익률로 조정한다. 판매 단계 이익률(광고 전, `cigro_sales_report`)끼리의 비율만 빌린다. 광고 전 이익률과 기준(부가세·기타손익)이 달라서다.
+회사 평균 m 대신 그 매체 상품의 이익률로 조정한다. 판매 단계 이익률(광고 전. BI 경로는 손익 일별(빠름), 고정 툴 경로는 `cigro_sales_report`. 받는 법은 `plan.md` 5절)끼리의 비율만 빌린다. 광고 전 이익률과 기준(부가세·기타손익)이 달라서다.
 
 - **매체 m** = 회사 m × (그 매체 상품의 판매 단계 이익률 ÷ 회사 판매 단계 이익률)
 - **공헌이익 추정** = 전환매출 × 보정 계수 × 매체 m − 광고비 × (실부담 ÷ 세전 광고비)

@@ -11,7 +11,9 @@ as_of 가 그 달 마지막 날이면 결산, 아니면 주간 점검으로 본�
 
 actual.json: {"as_of": "2026-12-10", "channels": [{"name", "ad_cost", "conversion_value", "conversions"}],
               "actual_payment": 결제금액(선택, cigro_profit_summary current.actual_payment),
-              "uncollected": [{"name": 매체, "reason": 이유}](선택)}
+              "uncollected": [{"name": 매체, "reason": 이유}](선택),
+              "source": "bi"|"fixed"(선택, from_mcp.py 가 넣는다. 계획 파일의 source 와 다르면 결산에 한 줄)}
+actual.json 은 scripts/from_mcp.py --mode track 으로 만든다(툴 응답을 옮겨 적지 않는다).
 
 값이 없으면 0이 아니라 "미수집"이다. 숫자(0 포함)만 수집된 값으로 본다.
   - 계획 매체인데 channels 에 행이 없거나, ad_cost 가 null·없음, 또는 uncollected 에 있음 → 미수집(매체 전체)
@@ -169,7 +171,8 @@ def track(plan, actual):
         seen.add(name)
         a = got.get(name)
         if name in declared or a is None or not _has(a.get("ad_cost")):
-            reason = declared.get(name) or ("실적에 행이 없음" if a is None else "광고비 값이 비어 있음")
+            # 실적이 밝힌 이유 → 없으면 계획 파일의 이유(행이 없을 때) → 일반 문구 (QA-E3-4)
+            reason = declared.get(name) or ((plan_reason or "실적에 행이 없음") if a is None else "광고비 값이 비어 있음")
             rows.append({
                 "name": name, "decision": None, "budget": None, "spent": None, "spent_ratio": None,
                 "projected": None, "pace": None, "roas": None, "platform_roas": None,
@@ -251,9 +254,19 @@ def track(plan, actual):
         summary["uncollected_count"] = len([r for r in missing if not r.get("planned_uncollected")])
         summary["uncollected_unbudgeted_count"] = len([r for r in missing if r.get("planned_uncollected")])
         summary["uncollected_unplanned"] = [n for n, _ in unplanned_declared]
+        budgeted_missing = [r for r in missing if not r.get("planned_uncollected")]
+        planned_missing = [r for r in missing if r.get("planned_uncollected")]
+        # 계획 때도 미수집이던 매체는 매체마다 줄을 만들지 않고 이유별로 묶어 한 줄로 알린다(QA-E3-4).
+        # 이유를 앞에 둔다(ADB-007 v1.7 7.4): "… 않았습니다. {이유 1}: A, B. {이유 2}: C."
+        by_reason = {}
+        for r in planned_missing:
+            by_reason.setdefault(r["uncollected_reason"], []).append(r["name"])
+        planned_line = ([f"계획 때도 미수집이던 {len(planned_missing)}개 매체가 이번에도 수집되지 않아 판단하지 않았습니다. "
+                         + " ".join(f"{why}: {', '.join(ns)}." for why, ns in by_reason.items())]
+                        if planned_missing else [])
         summary["warnings"] = [
             f"{r['name']} 실적이 수집되지 않았습니다({r['uncollected_reason']}). 이 매체는 판단하지 않았고 합계에서 뺐습니다. "
-            "수집을 복구한 뒤 다시 점검하세요." for r in missing] + [
+            "수집을 복구한 뒤 다시 점검하세요." for r in budgeted_missing] + planned_line + [
             f"{r['name']} 전환매출이 수집되지 않았습니다({r['uncollected_reason']}). 이 매체의 ROAS는 판단하지 않았고 "
             "합계 ROAS에서 뺐습니다" + ("(광고비는 계획 때 미수집 매체로 따로 적었습니다)" if r in unbudgeted
                                      else "(광고비는 쓴 돈 합계에 넣었습니다)") +
@@ -274,6 +287,10 @@ def track(plan, actual):
     if scale < 1.0:
         summary["notes"].append(f"ROAS는 계획 때처럼 겹친 전환을 깎은 값(플랫폼 보고 × {scale:.2f})입니다. "
                                 f"광고 관리자 화면 숫자와 견주려면 {1 / scale:.2f}배 하세요.")
+
+    # 계획과 실적을 서로 다른 리포트 툴(BI·고정)에서 읽은 달의 결산에는 한 줄을 붙인다(ADB-007 v1.3 2.4).
+    if closing and plan.get("source") and actual.get("source") and plan["source"] != actual["source"]:
+        summary["notes"].append("이번 달 계획과 실적은 서로 다른 리포트 툴에서 읽었습니다.")
 
     if closing:
         # 결산: 판정별로 목표를 얼마나 맞혔는지 → 다음 계획의 기준을 고칠지 판단 근거

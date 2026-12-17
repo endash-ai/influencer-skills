@@ -12,12 +12,15 @@ cigro MCP 툴 결과에서 옮겨 적은 숫자(JSON)를 받아 같은 규칙으
   python3 budget.py --example                                    # 입력 예시 출력
 
 입력의 context(담당자가 알려 준 매체 사정)와 history(지난 결산 요약)는 계산에 쓰지 않고 계획 파일로 그대로 넘긴다.
+입력은 scripts/from_mcp.py --mode plan 으로 만든다. 그 출력의 channels[].id·uncollected[].id(채널 id)와
+source(bi|fixed)도 계산에 쓰지 않고 계획 파일로 넘기기만 한다.
 
 입력 형식은 --example 참고. 금액은 원 단위 숫자.
 """
 from __future__ import annotations
 
 import json
+import os
 import sys
 
 DEFAULTS = {
@@ -133,6 +136,9 @@ def _loss_protected(r, cfg):
     return bool(r["accept_loss"] and r["margin_ratio"] is not None and r["margin_ratio"] < cfg["decrease_ratio"])
 
 
+PRODUCT_MARGIN_NA = "이 기간은 원가가 입력된 판매가 없어 상품별 이익률을 반영하지 못했습니다. 회사 전체 기준으로 계산했습니다."
+
+
 def compute(data):
     cfg = {**DEFAULTS, **(data.get("settings") or {})}
     t = data.get("totals") or {}
@@ -209,6 +215,11 @@ def compute(data):
     elif mapping is not None and mapping < cfg["warn_cogs_mapping"]:
         summary["warnings"].append(
             f"원가 매핑률 {mapping * 100:.1f}%: 원가가 빠진 만큼 이익률이 부풀어 손익분기 ROAS가 실제보다 낮게, 판정이 후하게 나옵니다.")
+    # 설계 v1.7 3절 4번(ADB-007 QA-R7-1): 원가 매핑률 0 = 원가가 입력된 판매가 없는 기간. 상품별 이익률은 반영되지 않는다
+    # (위에서 m_pre 를 0 으로 두므로 products_margin_rate 를 넣었어도 쓰이지 않는다). 정해진 문장을 스크립트가 내서
+    # 모델이 문장을 지어내지 않게 한다. 스킬은 이 경고를 고치지 않고 전한다.
+    if mapping == 0:
+        summary["warnings"].append(PRODUCT_MARGIN_NA)
     if m_pre <= 0 and summary["breakeven_blended_roas"] is not None:
         summary["warnings"].append("광고 전 공헌이익이 0 이하입니다. 광고 효율 이전에 원가·수수료 구조부터 점검해야 하며, 손익분기 ROAS를 낼 수 없습니다.")
     elif m_pre >= cfg["max_margin_rate"]:
@@ -540,6 +551,9 @@ def plan_document(res, data, month):
     """계획 파일: 사람이 읽는 요약 + 스크립트가 읽는 JSON 블록(track.py 가 읽는다)."""
     s, rows = res["summary"], res["channels"]
     per = s.get("period") or {}
+    # from_mcp.py 가 붙인 매체 id(채널 id)와 출처(source: bi|fixed)는 계산에 쓰지 않고 계획 파일로 넘기기만 한다.
+    ids = {str(c["name"]): c["id"] for c in (data.get("channels") or []) + (data.get("uncollected") or [])
+           if isinstance(c, dict) and c.get("name") and c.get("id")}
     plan = {
         "version": 1,
         "month": month,
@@ -554,6 +568,7 @@ def plan_document(res, data, month):
             "target_conversion_value": r["expected_conversion_value"],
             "breakeven_roas": r["breakeven_roas"], "margin_basis": r["margin_basis"],
             **({"allocation_note": r["allocation_note"]} if r.get("allocation_note") else {}),
+            **({"id": ids[r["name"]]} if r["name"] in ids else {}),
         } for r in rows if r["decision"] != "미수집"],
         "context": data.get("context") or {},
         "history": data.get("history") or [],
@@ -561,7 +576,9 @@ def plan_document(res, data, month):
     }
     declared = [u for u in (s.get("uncollected") or []) if u["name"] in {r["name"] for r in rows if r["decision"] == "미수집"}]
     if declared:
-        plan["uncollected"] = declared
+        plan["uncollected"] = [dict(u, **({"id": ids[u["name"]]} if u["name"] in ids else {})) for u in declared]
+    if data.get("source"):
+        plan["source"] = data["source"]
     lines = [f"# 광고 예산 계획 {month}", "",
              f"- 브랜드: {plan['brand']} / 기준 기간: {per.get('from', '?')} ~ {per.get('to', '?')}",
              f"- 총예산: {_w(plan['total_budget'])}원 / 손익분기 ROAS: {_r(plan['breakeven_blended_roas'])}", "",
@@ -579,6 +596,30 @@ def plan_document(res, data, month):
     lines += ["", "이 파일을 지우거나 고치지 말고, 주간 점검·월말 결산 때 대화에 올려 주세요.", "",
               PLAN_START, "```json", json.dumps(plan, ensure_ascii=False, indent=1), "```", PLAN_END, ""]
     return "\n".join(lines)
+
+
+def normalize_context(ctx):
+    """context(담당자가 알려 준 사정)는 {"이름": "사정"} 객체다(ADB-007 QA-R6-1).
+    plan.md 대로 적다 보면 "메타: 진정 앰플 위주" 같은 글이나 그런 글의 목록으로 오기도 한다. 그때는 첫 ": " 앞을 이름,
+    뒤를 사정으로 읽어 객체로 바꾼다(": " 가 없으면 이름 "메모"). 같은 이름이 또 오면 " / " 로 잇는다.
+    그 밖의 모양(숫자·참거짓, 글이 아닌 것이 섞인 목록)은 ValueError."""
+    if ctx is None:
+        return {}
+    if isinstance(ctx, dict):
+        return ctx
+    items = [ctx] if isinstance(ctx, str) else ctx if isinstance(ctx, list) else None
+    if items is None or not all(isinstance(x, str) for x in items):
+        raise ValueError('context 는 {"매체 이름": "사정"} 모양이어야 합니다(예: {"메타": "진정 앰플 위주(검색어 진정 앰플)"}).')
+    out = {}
+    for x in items:
+        for line in x.splitlines():
+            line = line.strip().lstrip("-•* ").strip()
+            if not line:
+                continue
+            k, sep, v = line.partition(": ")
+            k, v = (k.strip(), v.strip()) if sep and k.strip() else ("메모", line)
+            out[k] = f"{out[k]} / {v}" if k in out else v
+    return out
 
 
 def _opt(argv, name):
@@ -603,17 +644,40 @@ def main(argv):
     if len(paths) != 1:
         print(__doc__, file=sys.stderr)
         return 2
-    with open(paths[0], encoding="utf-8") as f:
-        data = json.load(f)
+    # 입력 검사와 계산을 모두 끝낸 뒤에만 계획 파일을 쓴다. 실패하면 같은 이름의 예전 계획 파일은 그대로 둔다(QA-R6-1).
     try:
+        with open(paths[0], encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("입력은 JSON 객체여야 합니다.")
+        data["context"] = normalize_context(data.get("context"))
         res = compute(data)
-    except ValueError as e:
+        doc = plan_document(res, data, month) if plan_out else None
+        text = json.dumps(res, ensure_ascii=False, indent=2) if "--json" in argv else to_markdown(res)
+    except ValueError as e:  # json.JSONDecodeError 도 여기로 온다
         print(f"입력 오류: {e}", file=sys.stderr)
         return 1
-    print(json.dumps(res, ensure_ascii=False, indent=2) if "--json" in argv else to_markdown(res))
+    except OSError as e:
+        print(f"입력 오류: 입력 파일을 열지 못했습니다({paths[0]}: {e.strerror}).", file=sys.stderr)
+        return 1
+    except Exception as e:  # 어떤 입력에도 파이썬 추적 출력으로 끝나지 않는다
+        print(f"입력 오류: 입력을 읽지 못했습니다({type(e).__name__}).", file=sys.stderr)
+        return 1
     if plan_out:
-        with open(plan_out, "w", encoding="utf-8") as f:
-            f.write(plan_document(res, data, month))
+        tmp = plan_out + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(doc)
+            os.replace(tmp, plan_out)
+        except OSError as e:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            print(f"계획 파일을 쓰지 못했습니다({plan_out}: {e.strerror or type(e).__name__}).", file=sys.stderr)
+            return 1
+    print(text)
+    if plan_out:
         print(f"\n계획 파일 저장: {plan_out}")
     return 0
 
