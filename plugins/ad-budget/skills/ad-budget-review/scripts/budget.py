@@ -42,7 +42,10 @@ EXAMPLE = {
     "_note": "totals 의 actual_payment·contribution_margin·pnl_ad_cost·pnl_ad_vat 는 cigro_profit_summary 의 "
              "current.actual_payment·contribution_margin·extra_revenue·ad_cost·ad_vat, cogs_mapping_rate 는 "
              "coverage.cogs_mapped_lines ÷ coverage.total_lines, totals.ad_cost 는 cigro_ad_report(group_by=channel) "
-             "summary.current.ad_cost, channels 는 그 rows. daily 는 cigro_ad_report(group_by=date, channels=[매체]) rows.",
+             "summary.current.ad_cost, channels 는 그 rows. daily 는 cigro_ad_report(group_by=date, channels=[매체]) rows. "
+             "매체 값이 수집되지 않았으면 0을 쓰지 말고 null 로 둔다(그 매체는 보류). 실제 0만 0으로 쓴다. "
+             "수집이 멈춰 행 자체가 없는 매체는 최상위 uncollected 에 이름과 이유를 넣는다"
+             "(예: \"uncollected\": [{\"name\": \"틱톡\", \"reason\": \"수집 중단\"}]).",
     "totals": {"actual_payment": 120_000_000, "contribution_margin": 9_000_000, "extra_revenue": 0,
                "cogs_mapping_rate": 0.97,
                "pnl_ad_cost": 31_090_909, "pnl_ad_vat": 1_090_909, "ad_cost": 30_000_000},
@@ -117,6 +120,14 @@ def saturation(weekly, cfg):
             if drop > 0 else f"많이 쓴 주에도 ROAS 유지(광고비 {spend_gap:.1f}배)"}
 
 
+def _change_text(r):
+    """배분 변화 폭 문구. 1% 미만은 반올림하면 '0%'로 읽히므로 실제 금액으로 적는다."""
+    chg = r["proposed"] / r["ad_cost"] - 1 if r["ad_cost"] else 0.0
+    if abs(chg) < 0.01:
+        return f"{abs(r['proposed'] - r['ad_cost']):,.0f}원(1% 미만)"
+    return f"{abs(chg) * 100:.0f}%"
+
+
 def _loss_protected(r, cfg):
     """손해 감수 매체: accept_loss 때문에 줄임·크게 줄임 대신 유지로 둔 매체(담당자에게 '줄이지 않는다'고 적은 매체)."""
     return bool(r["accept_loss"] and r["margin_ratio"] is not None and r["margin_ratio"] < cfg["decrease_ratio"])
@@ -134,7 +145,24 @@ def compute(data):
     pnl_ad_vat = _num(t.get("pnl_ad_vat"), "totals.pnl_ad_vat")
     if payment <= 0:
         raise ValueError("totals.actual_payment(결제금액)가 0 이하라 계산할 수 없습니다.")
-    channels_in = data.get("channels") or []
+    # 미수집: 없는 값에서 0을 추론하지 않는다. uncollected 로 명시했거나 광고비가 없는 매체는 계산에서 빼고
+    # 판정 표에 '미수집' 행으로만 남긴다(행이 있어도 uncollected 가 우선한다).
+    declared = {}
+    for u in data.get("uncollected") or []:
+        if isinstance(u, dict) and u.get("name"):
+            declared[str(u["name"])] = str(u.get("reason") or "").strip()
+        elif isinstance(u, str):
+            declared[u] = ""
+    channels_in, uncollected = [], []
+    for c in data.get("channels") or []:
+        name = str(c.get("name") or "이름 없음")
+        if name in declared:
+            continue
+        if c.get("ad_cost") is None:
+            uncollected.append({"name": name, "reason": "광고비가 수집되지 않음"})
+            continue
+        channels_in.append(c)
+    uncollected = [{"name": n, "reason": r} for n, r in declared.items()] + uncollected
     # 매체별 광고비는 광고 리포트의 세전 광고비. 합계는 광고 리포트 summary 값을 우선한다.
     ad_cost = _num(t.get("ad_cost"), "totals.ad_cost") if t.get("ad_cost") is not None else \
         sum(_num(c.get("ad_cost"), "ad_cost") for c in channels_in)
@@ -145,7 +173,10 @@ def compute(data):
     # 광고 전 공헌이익 = 공헌이익에 광고 실부담을 되돌린 값
     cm_pre = cm + burden - extra_revenue
     m_pre = cm_pre / payment
-    sum_conv = sum(_num(c.get("conversion_value"), "conversion_value") for c in channels_in)
+    # 기여 보정 계수는 수집된 전환매출만으로 계산한다.
+    sum_conv = sum(_num(c.get("conversion_value"), "conversion_value") for c in channels_in
+                   if c.get("conversion_value") is not None)
+    conv_missing = bool(uncollected) or any(c.get("conversion_value") is None for c in channels_in)
     attribution_share = sum_conv / payment
     # 플랫폼 전환매출 합이 실제 결제금액보다 크면 중복 기여가 확실하므로 그 비율만큼 깎는다.
     scale = min(1.0, 1 / attribution_share) if attribution_share > 0 else 1.0
@@ -189,14 +220,20 @@ def compute(data):
     if attribution_share > 1:
         summary["warnings"].append(
             f"플랫폼 전환매출 합이 실제 결제금액의 {attribution_share * 100:.0f}%입니다. 같은 주문을 여러 매체가 자기 성과로 잡고 있어, 매체별 ROAS를 {scale * 100:.0f}% 수준으로 깎아 판정했습니다.")
+    if conv_missing:
+        summary["warnings"].append("미수집 매체가 있어 광고 기여 비중은 실제보다 낮게 나옵니다.")
+    # 행이 없는 미수집 매체 경고는 총예산이 남는지·모자라는지 본 뒤(배분 계산 뒤) 이 자리에 넣는다.
+    unc_warn_at = len(summary["warnings"])
 
     rows = []
     for c in channels_in:
         name = str(c.get("name") or "이름 없음")
         cost = _num(c.get("ad_cost"), f"{name}.ad_cost")
-        conv = _num(c.get("conversion_value"), f"{name}.conversion_value")
-        n_conv = _num(c.get("conversions"), f"{name}.conversions")
-        roas = _roas(conv, cost)
+        missing = [label for key, label in (("conversion_value", "전환매출"), ("conversions", "전환수"))
+                   if c.get(key) is None]
+        conv = _num(c.get("conversion_value"), f"{name}.conversion_value") if c.get("conversion_value") is not None else None
+        n_conv = _num(c.get("conversions"), f"{name}.conversions") if c.get("conversions") is not None else None
+        roas = _roas(conv, cost) if conv is not None else None
         adj = roas * scale if roas is not None else None
         # 매체가 파는 상품의 이익률을 알면(담당자 답 + cigro_sales_report 상품별) 회사 평균 대신 그 비율로 m 을 조정한다.
         # 판매 단계 이익률끼리의 비율만 빌려 쓴다(광고 전 이익률과 기준이 달라서).
@@ -208,15 +245,20 @@ def compute(data):
             m_ch = m_pre * _num(pm, f"{name}.products_margin_rate") / _num(sm, "totals.sales_stage_margin_rate")
             margin_basis = str(c.get("products_label") or "지정 상품")
         be = (burden_factor / m_ch * 100) if cost > 0 and m_ch > 0 else None
-        ratio = adj / be if adj is not None and be else None
-        est_margin = conv * scale * m_ch - cost * burden_factor if m_ch > 0 else None
+        ratio = adj / be if adj is not None and be and not missing else None
+        est_margin = conv * scale * m_ch - cost * burden_factor if m_ch > 0 and not missing else None
         accept_loss = bool(c.get("accept_loss"))
         prev = c.get("prev") or None
         prev_roas = _roas(_num(prev.get("conversion_value"), "prev.conversion_value"),
                           _num(prev.get("ad_cost"), "prev.ad_cost")) if prev else None
         sat = saturation(c.get("weekly") or weekly_from_daily(c.get("daily")), cfg)
 
-        if cost < cfg["min_spend"] or n_conv < cfg["min_conversions"]:
+        if missing:
+            # 값이 수집되지 않은 매체는 판정하지 않고 지금 금액을 유지한다(재배분 대상에서도 빠진다).
+            decision, change = "보류", 0.0
+            josa = "가" if missing[-1] == "전환수" else "이"
+            why = f"{'·'.join(missing)}{josa} 수집되지 않아 판정하지 않았습니다. 지금 금액을 유지합니다."
+        elif cost < cfg["min_spend"] or n_conv < cfg["min_conversions"]:
             decision, change = "보류", 0.0
             why = f"표본이 작음(광고비 {cost:,.0f}원·전환 {n_conv:,.0f}건). 지금 금액을 유지하며 한 달 더 쌓습니다."
         elif ratio is None:
@@ -256,12 +298,13 @@ def compute(data):
 
         rows.append({
             "name": name, "ad_cost": cost, "ad_cost_share": cost / ad_cost if ad_cost else None,
-            "conversion_value": conv, "conversion_share_of_payment": conv / payment,
+            "conversion_value": conv, "conversion_share_of_payment": conv / payment if conv is not None else None,
             "conversions": n_conv, "roas": roas, "prev_roas": prev_roas, "adjusted_roas": adj,
             "breakeven_roas": be, "margin_ratio": ratio, "saturation": sat,
             "margin_rate": m_ch if m_ch > 0 else None, "margin_basis": margin_basis,
             "estimated_contribution": est_margin, "accept_loss": accept_loss,
             "decision": decision, "change": change, "reason": why,
+            **({"uncollected_fields": missing} if missing else {}),
         })
 
     # 다음 달 배분: 판정 폭을 적용한 뒤, 총예산이 주어지면 그 합에 맞춘다(보류 채널은 고정).
@@ -275,7 +318,11 @@ def compute(data):
     if budget is not None:
         budget = _num(budget, "next_budget")
         diff = budget - sum(r["proposed"] for r in rows)
-        if diff > 0:
+        surplus = diff
+        if diff > 0 and uncollected:
+            # 행이 없는 미수집 매체가 있으면 남는 돈은 그 매체 몫일 수 있어 어느 매체에도 더 주지 않는다.
+            summary["unallocated"] = diff
+        elif diff > 0:
             # 남는 돈은 손익분기 위에서 여유가 큰 채널에만, 이번 기간 대비 최대 +cap 까지.
             cap = 2 * cfg["step_up"]
             takers = sorted([r for r in rows if r["margin_ratio"] is not None and r["margin_ratio"] >= 1
@@ -318,21 +365,42 @@ def compute(data):
             # 3) 그래도 모자랄 때만 손해 감수 매체(accept_loss)를 줄인다 — 담당자에게 "줄이지 않는다"고 한 약속을 마지막까지 지킨다.
             protected = [r for r in rows if r["decision"] != "보류" and _loss_protected(r, cfg)]
             others = [r for r in rows if r["decision"] != "보류" and not _loss_protected(r, cfg)]
+            spared = 0.0
             if need > 0:
                 before = need
                 need = cut_down(others, need)
                 spared = before - need
-                if protected and spared > 0:
-                    summary["warnings"].append(
-                        f"손해 감수 매체({', '.join(r['name'] for r in protected)})를 지키느라 "
-                        f"다른 매체에서 {spared:,.0f}원을 줄였습니다.")
+            cut_protected = []
             if need > 0 and protected:
                 shortfall_before_protected = need
+                kept = {id(r): r["proposed"] for r in protected}
                 need = cut_down(protected, need)
+                cut_protected = [r for r in protected if r["proposed"] < kept[id(r)] - 0.5]
+            if cut_protected:
+                # ③까지 갔으면 "지키느라"가 아니다: 마지막까지 남겼지만 결국 줄였다고 적는다.
+                names = ", ".join(f"{r['name']} {_change_text(r)}" for r in cut_protected)
+                msg = f"손해 감수 매체({names})를 마지막까지 남겼지만 총예산이 모자라 결국 줄였습니다."
+                if spared > 0:
+                    msg += f" 그 전에 다른 매체에서 {spared:,.0f}원을 먼저 줄였습니다."
+                summary["warnings"].append(msg)
+            elif protected and spared > 0:
+                summary["warnings"].append(
+                    f"손해 감수 매체({', '.join(r['name'] for r in protected)})를 지키느라 "
+                    f"다른 매체에서 {spared:,.0f}원을 줄였습니다.")
             if need > 0:
                 summary["warnings"].append(
                     f"한 달 변경 폭(최대 −{cfg['step_deep_down'] * 100:.0f}%) 안에서는 총예산에 맞추려면 {need:,.0f}원이 더 줄어야 합니다. "
                     "어느 매체를 더 뺄지 담당자가 정합니다.")
+    if uncollected:
+        if budget is None:
+            tail = "이 매체 예산은 따로 정해야 합니다."
+        elif surplus > 0:
+            tail = (f"총예산에서 남는 {surplus:,.0f}원은 이 매체 몫일 수 있어 다른 매체에 배분하지 않았습니다. "
+                    "이 매체 예산을 정한 뒤 다시 계산하세요.")
+        else:
+            tail = "총예산에 이 매체 몫이 들어 있다면 다른 매체를 더 줄여야 합니다."
+        summary["warnings"][unc_warn_at:unc_warn_at] = [
+            f"{u['name']}은(는) 수집되지 않아 이 계획에서 빠졌습니다. {tail}" for u in uncollected]
     for r in rows:
         base = r.pop("_base")
         if abs(r["proposed"] - base) < 0.5:
@@ -340,15 +408,15 @@ def compute(data):
         chg = r["proposed"] / r["ad_cost"] - 1 if r["ad_cost"] else 0.0
         if _loss_protected(r, cfg) and r["proposed"] < base:
             note = (f"다만 다른 매체를 한 달 최대 폭까지 줄여도 총예산에 {shortfall_before_protected or 0:,.0f}원이 "
-                    f"모자라 {-chg * 100:.0f}% 줄였습니다.")
+                    f"모자라 {_change_text(r)} 줄였습니다.")
         elif r["proposed"] > base:
-            note = f"총예산이 남아 {chg * 100:.0f}% 늘렸습니다."
+            note = f"총예산이 남아 {_change_text(r)} 늘렸습니다."
         elif chg > 0.00005:
-            note = f"총예산에 맞추느라 {chg * 100:.0f}%만 늘렸습니다."
+            note = f"총예산에 맞추느라 {_change_text(r)}만 늘렸습니다."
         elif chg >= -0.00005:
             note = "총예산에 맞추느라 늘리지 못했습니다."
         else:
-            note = f"총예산에 맞추느라 {-chg * 100:.0f}% 줄였습니다."
+            note = f"총예산에 맞추느라 {_change_text(r)} 줄였습니다."
         r["allocation_note"] = note
         r["allocation_change"] = round(chg, 4)
     for r in rows:
@@ -357,11 +425,41 @@ def compute(data):
         kept = r["proposed"] - extra
         r["expected_conversion_value"] = kept * base_roas + extra * base_roas * cfg["increase_haircut"]
         r["target_roas"] = _roas(r["expected_conversion_value"], r["proposed"])
+        if r.get("uncollected_fields"):
+            r["expected_conversion_value"] = r["target_roas"] = None
     total_proposed = sum(r["proposed"] for r in rows)
     summary["next_total"] = total_proposed
-    summary["next_expected_conversion_value"] = sum(r["expected_conversion_value"] for r in rows)
+    summary["next_expected_conversion_value"] = sum(r["expected_conversion_value"] for r in rows
+                                                    if r["expected_conversion_value"] is not None)
     summary["settings"] = cfg
-    return {"summary": summary, "channels": rows}
+    if uncollected or any(r.get("uncollected_fields") for r in rows):
+        summary["incomplete"] = True
+        summary["uncollected"] = uncollected + [
+            {"name": r["name"], "reason": "·".join(r["uncollected_fields"]) + " 미수집"}
+            for r in rows if r.get("uncollected_fields")]
+    unc_rows = [{
+        "name": u["name"], "ad_cost": None, "ad_cost_share": None, "conversion_value": None,
+        "conversion_share_of_payment": None, "conversions": None, "roas": None, "prev_roas": None,
+        "adjusted_roas": None, "breakeven_roas": None, "margin_ratio": None,
+        "saturation": {"status": "unknown", "reason": "수집되지 않음"}, "margin_rate": None, "margin_basis": None,
+        "estimated_contribution": None, "accept_loss": False, "decision": "미수집", "change": None,
+        "reason": f"수집되지 않아 판정하지 않았습니다({u['reason'] or '이유 없음'}). 이 계획에서 빠졌습니다.",
+        "proposed": None, "expected_conversion_value": None, "target_roas": None,
+    } for u in uncollected]
+    return {"summary": summary, "channels": unc_rows + rows}
+
+
+def _signed_pct(chg, amount=None):
+    """증감 칸. 0이 아닌 변화(1원 이상)가 반올림으로 0%·0.0%로 보이지 않게 한다:
+    정수 %가 0이면 소수 첫째 자리, 그것도 0이면 '+0.1% 미만'/'-0.1% 미만'."""
+    text = f"{chg * 100:+.0f}%"
+    if amount is not None and abs(amount) < 0.5:
+        return text                      # 실제로 변화가 없음(부동소수점 오차 포함) — 지금 표기 그대로
+    if chg != 0 and float(text[:-1]) == 0:
+        text = f"{chg * 100:+.1f}%"
+        if float(text[:-1]) == 0:
+            text = f"{'+' if chg > 0 else '-'}0.1% 미만"
+    return text
 
 
 def _w(v):
@@ -397,12 +495,18 @@ def to_markdown(res):
             "|---|---|---|---|---|---|---|---|---|---|"]
     sat_label = {"saturated": "있음", "ok": "없음", "unknown": "모름"}
     for r in rows:
+        if r["decision"] == "미수집":
+            out.append(f"| {r['name']} | - | - | - | - | - | - | - | - | **미수집** |")
+            continue
         out.append(f"| {r['name']} | {_w(r['ad_cost'])} ({_p(r['ad_cost_share'])}) | {_r(r['roas'])} | "
                    f"{_r(r['adjusted_roas'])} | {_r(r['breakeven_roas'])} | {_p(r['margin_ratio'])} | "
                    f"{_w(r['estimated_contribution'])} | {r['margin_basis']} ({_p(r['margin_rate'], 1)}) | "
                    f"{sat_label[r['saturation']['status']]} | **{r['decision']}** |")
     out.append("")
     for r in rows:
+        if r["decision"] == "미수집":
+            out.append(f"- **{r['name']}**: {r['reason']}")
+            continue
         note = f" {r['allocation_note']}" if r.get("allocation_note") else ""
         out.append(f"- **{r['name']}**: {r['reason']}{note} 포화: {r['saturation']['reason']}.")
     out += ["", "## 다음 달 미디어믹스", "",
@@ -410,13 +514,18 @@ def to_markdown(res):
             "|---|---|---|---|---|---|---|"]
     tot = s["next_total"] or 0
     for r in rows:
+        if r["decision"] == "미수집":
+            out.append(f"| {r['name']} | - |  | - | - | - | - |")
+            continue
         chg = (r["proposed"] / r["ad_cost"] - 1) if r["ad_cost"] else None
         mark = " (배분 조정)" if r.get("allocation_note") else ""
         out.append(f"| {r['name']} | {_w(r['ad_cost'])} | {_w(r['proposed'])} | "
-                   f"{'-' if chg is None else f'{chg * 100:+.0f}%'}{mark} | {_p(r['proposed'] / tot if tot else None)} | "
+                   f"{'-' if chg is None else _signed_pct(chg, r['proposed'] - r['ad_cost'])}{mark} | {_p(r['proposed'] / tot if tot else None)} | "
                    f"{_w(r['expected_conversion_value'])} | {_r(r['target_roas'])} |")
+    # 목표 전환매출을 낼 수 없는 매체(값 미수집)는 합계 목표 ROAS 의 분모에서 뺀다.
+    target_base = sum(r["proposed"] for r in rows if r["expected_conversion_value"] is not None)
     out.append(f"| **합계** | {_w(s['ad_cost'])} | {_w(tot)} | | 100% | {_w(s['next_expected_conversion_value'])} | "
-               f"{_r(_roas(s['next_expected_conversion_value'], tot))} |")
+               f"{_r(_roas(s['next_expected_conversion_value'], target_base))} |")
     adjusted = [r for r in rows if r.get("allocation_note")]
     if adjusted:
         out += ["", "배분 조정(판정 폭과 다르게 배분한 매체, 판정은 효율 판정 그대로):"]
@@ -445,11 +554,14 @@ def plan_document(res, data, month):
             "target_conversion_value": r["expected_conversion_value"],
             "breakeven_roas": r["breakeven_roas"], "margin_basis": r["margin_basis"],
             **({"allocation_note": r["allocation_note"]} if r.get("allocation_note") else {}),
-        } for r in rows],
+        } for r in rows if r["decision"] != "미수집"],
         "context": data.get("context") or {},
         "history": data.get("history") or [],
         "settings": {k: v for k, v in s["settings"].items() if DEFAULTS.get(k) != v},
     }
+    declared = [u for u in (s.get("uncollected") or []) if u["name"] in {r["name"] for r in rows if r["decision"] == "미수집"}]
+    if declared:
+        plan["uncollected"] = declared
     lines = [f"# 광고 예산 계획 {month}", "",
              f"- 브랜드: {plan['brand']} / 기준 기간: {per.get('from', '?')} ~ {per.get('to', '?')}",
              f"- 총예산: {_w(plan['total_budget'])}원 / 손익분기 ROAS: {_r(plan['breakeven_blended_roas'])}", "",
@@ -457,6 +569,9 @@ def plan_document(res, data, month):
     for c in plan["channels"]:
         lines.append(f"| {c['name']} | {_w(c['basis_ad_cost'])} | {_w(c['budget'])} | {c['decision']} | "
                      f"{_r(c['target_roas'])} | {_w(c['target_conversion_value'])} |")
+    if plan.get("uncollected"):
+        lines += ["", "수집되지 않아 이 계획에서 빠진 매체: " +
+                  ", ".join(f"{u['name']}({u['reason']})" if u["reason"] else u["name"] for u in plan["uncollected"])]
     if plan["context"]:
         lines += ["", "## 담당자가 알려 준 사정", ""]
         for k, v in plan["context"].items():
