@@ -4,19 +4,23 @@
 
 ## 1. 쓰는 숫자와 출처
 
-| 값 | 출처 (cigro MCP) |
-|---|---|
-| 결제금액 | `cigro_profit_summary` → `current.actual_payment` |
-| 기타수익 | `cigro_profit_summary` → `current.extra_revenue` |
-| 원가 매핑률 | `cigro_profit_summary` → `coverage.cogs_mapped_lines ÷ coverage.total_lines` |
-| 공헌이익 | `cigro_profit_summary` → `current.contribution_margin` |
-| 손익 광고비, 그중 매입세액으로 공제되는 광고 부가세 | `cigro_profit_summary` → `current.ad_cost`, `current.ad_vat` |
-| 매체별 광고비(세전)·전환매출·전환수 | `cigro_ad_report` `group_by: channel` → `rows[].metrics` |
-| 광고비 합계(세전) | `cigro_ad_report` → `summary.current.ad_cost` |
-| 지난 기간 매체별 값 | 같은 호출에 `compare: previous_period` → 매체별로 한 번 더 받거나, 지난 기간으로 한 번 더 호출 |
-| 매체별 일별 광고비·전환매출 | `cigro_ad_report` `group_by: date`, `channels: [매체]`, 최근 84일 |
+응답은 `scripts/from_mcp.py`가 읽어 `budget.py` 입력으로 바꾼다. 아래는 그 스크립트가 어느 값을 읽는지다. 코드 실행을 못 쓰는 환경에서 직접 계산할 때도 같은 값을 쓴다. BI 경로의 데이터셋·입력은 `plan.md` 2절 표의 번호다.
 
-`cigro_ad_report`의 `rows`에는 지난 기간 값이 행마다 붙지 않는다. 매체별 지난 기간 ROAS가 필요하면 지난 기간으로 `group_by: channel`을 한 번 더 부른다.
+| 값 | BI 경로 (`cigro_bi_report`) | 고정 툴 경로 |
+|---|---|---|
+| 결제금액 | 1번 손익 일별 `metric(payment_amount)` | `cigro_profit_summary` → `current.actual_payment` |
+| 기타수익 | 1번 `metric(extra_revenue)` | `cigro_profit_summary` → `current.extra_revenue` |
+| 원가 매핑률 | 2번 손익 일별(빠름) `metric(cogs_coverage_pct)` ÷ 100 | `cigro_profit_summary` → `coverage.cogs_mapped_lines ÷ coverage.total_lines` |
+| 공헌이익 | 1번 `metric(contribution_margin)` | `cigro_profit_summary` → `current.contribution_margin` |
+| 손익 광고비, 그중 매입세액으로 공제되는 광고 부가세 | 1번 `metric(ad_cost)`, `metric(ad_input_vat)` | `cigro_profit_summary` → `current.ad_cost`, `current.ad_vat` |
+| 매체별 광고비(세전)·전환매출·전환수 | 3번 광고 일별(매체별) `metric(ad_cost)`, `metric(conversion_value)`, `metric(conversions)`. 매체는 `ad_channel_id` | `cigro_ad_report` `group_by: channel` → `rows[].metrics`. 매체는 `rows[].key` |
+| 광고비 합계(세전) | 3번 매체별 광고비의 합 | `cigro_ad_report` → `summary.current.ad_cost` |
+| 지난 기간 매체별 값 | 4번(같은 입력, 바로 앞 같은 길이 기간) | 지난 기간으로 `group_by: channel`을 한 번 더 호출 |
+| 매체별 일별 광고비·전환매출 | 5번 광고 일별(날짜·매체별), 최근 84일 | `cigro_ad_report` `group_by: date`, `channels: [매체]`, 최근 84일 |
+| 매체 이름·수집 상태 | overview `ad_channels[]`의 `channel`, 계정별 마지막 수집일 | 같음 |
+
+- 값은 원 단위로 한 번 반올림한다(합계는 더한 뒤에 반올림). 원가 매핑률은 소수 넷째 자리까지 둔다.
+- `cigro_ad_report`의 `rows`에는 지난 기간 값이 행마다 붙지 않는다. 매체별 지난 기간 ROAS가 필요하면 지난 기간으로 `group_by: channel`을 한 번 더 부른다.
 
 ## 2. 핵심 식
 
@@ -36,7 +40,7 @@
 
 ### 매체가 파는 상품을 알 때
 
-회사 평균 m 대신 그 매체 상품의 이익률로 조정한다. 판매 단계 이익률(광고 전, `cigro_sales_report`)끼리의 비율만 빌린다. 광고 전 이익률과 기준(부가세·기타손익)이 달라서다.
+회사 평균 m 대신 그 매체 상품의 이익률로 조정한다. 판매 단계 이익률(광고 전. BI 경로는 손익 일별(빠름), 고정 툴 경로는 `cigro_sales_report`. 받는 법은 `plan.md` 5절)끼리의 비율만 빌린다. 광고 전 이익률과 기준(부가세·기타손익)이 달라서다.
 
 - **매체 m** = 회사 m × (그 매체 상품의 판매 단계 이익률 ÷ 회사 판매 단계 이익률)
 - **공헌이익 추정** = 전환매출 × 보정 계수 × 매체 m − 광고비 × (실부담 ÷ 세전 광고비)
@@ -53,7 +57,7 @@
 | 손익분기 대비 90~100% | 유지 (늘리지 않고 효율 낮은 캠페인 정리) | 그대로 |
 | 그 밖 (100~130%) | 유지 | 그대로 |
 
-- 담당자가 손해를 감수한다고 한 매체(`accept_loss`)는 줄임·크게 줄임 대신 유지로 두고, 손해 추정액을 함께 적는다.
+- 담당자가 손해를 감수한다고 한 매체(`accept_loss`)는 줄임·크게 줄임 대신 유지로 두고, 손해 추정액을 함께 적는다. 총예산이 모자라도 이 매체는 **마지막에만** 줄인다(5절). 다른 매체를 한 달 최대 폭까지 줄여도 모자랄 때만 줄이고, 그때는 모자란 금액과 줄인 폭을 문구에 적는다.
 - 늘림이어도 플랫폼 ROAS가 지난 기간보다 15% 넘게 떨어지는 중이면 유지로 바꾼다.
 - 90~100%를 바로 줄이지 않는 이유: 플랫폼이 못 잡는 기여(검색 유입, 재구매)가 있을 수 있어서다.
 - 한 달에 ±20%(크게 줄임은 −40%)만 움직인다. 한 번에 크게 바꾸면 무엇이 효과였는지 알 수 없다.
@@ -71,7 +75,8 @@
 1. 매체마다 판정 폭을 적용한 금액이 기본 제안이다.
 2. 담당자가 다음 달 총예산을 주면 합을 맞춘다.
    - **남을 때**: 손익분기 대비 100% 이상이고 포화가 없는 매체에, 여유가 큰 순서로 이번 기간 대비 최대 +40%까지 넣는다. 그래도 남으면 배분하지 않고 남는 금액이라고 알린다. 손익분기 아래 매체에 억지로 넣지 않는다.
-   - **모자랄 때**: 먼저 늘림 폭을 같은 비율로 줄인다. 즉 줄인 매체에서 나온 돈만큼만 늘린다. 그래도 모자라면 손익분기 대비가 낮은 매체부터 더 줄이되, 이번 기간 대비 −40%보다 깊게는 줄이지 않는다. 그래도 남는 부족분은 담당자가 정하도록 알린다.
+   - **모자랄 때**: 먼저 늘림 폭을 같은 비율로 줄인다. 즉 줄인 매체에서 나온 돈만큼만 늘린다. 그래도 모자라면 손익분기 대비가 낮은 매체부터 더 줄이되, 이번 기간 대비 −40%보다 깊게는 줄이지 않는다. **손해 감수 매체는 마지막이다.** 보류도 손해 감수도 아닌 매체를 먼저 −40%까지 줄이고, 그래도 모자랄 때만 손해 감수 매체를 같은 방식으로 줄인다. 그래도 남는 부족분은 담당자가 정하도록 알린다. 손해 감수 매체를 지키느라 다른 매체를 더 줄였으면 "손해 감수 매체(…)를 지키느라 다른 매체에서 {Z}원을 줄였습니다"라고, 손해 감수 매체까지 줄였으면 "손해 감수 매체({이름 줄인 비율})를 마지막까지 남겼지만 총예산이 모자라 결국 줄였습니다. 그 전에 다른 매체에서 {Z}원을 먼저 줄였습니다"라고 알린다.
+   - 판정은 효율 판정 그대로 둔다. 배분이 판정 폭과 달라진 매체에는 `allocation_note`(문장)와 `allocation_change`(이번 기간 대비 비율)를 따로 붙이고, 매체별 설명 끝과 미디어믹스 표("배분 조정")에 보여 준다. 계획 파일의 매체 항목에도 `allocation_note`가 남는다.
 3. **목표 전환매출** = 유지분 × 보정 ROAS + 늘린 금액 × 보정 ROAS × 0.85. 늘린 돈은 효율이 조금 떨어진다고 본다.
 
 ## 6. 기준을 바꾸고 싶을 때
